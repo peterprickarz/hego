@@ -1,22 +1,14 @@
 {
   "format_version": 1,
-  "source_fingerprint": "6d6450d926d20ff03e2f588c869e5f888f4ec43d473c5e5ea15db0d5690a875d",
+  "source_fingerprint": "130eebafa987def1888d186d588a8380d97a6d855edee02d2fe838c620fedee8",
   "artifacts": {
     "bin/hego.windows.template_debug.x86_64.dll": {
-      "sha256": "285609b1394eb56544d14d038f2cd5301751ccbf92aa83873c3b479530888c56",
-      "build_context": "platform=windows,target=template_debug,arch=x86_64,compiler=MSVC 19.36.32543,hfs=22.0.429,hapi_headers_sha256=0f8c511e35c188e472a2a903e0c18f52b162facc136d56f1611bad18e6332cbd"
+      "sha256": "ac290e4674201de8527346d92c147f9edf5b787dc153cdcae2c593414b6245ab",
+      "build_context": "platform=windows,target=template_debug,arch=x86_64,compiler=MSVC,hfs=22.0.429,hapi_headers_sha256=5ff6c095f34b18edf1b4300263324dbb060f3b9b60b5030da2a59aa0d699ebef"
     },
     "bin/hego.windows.template_release.x86_64.dll": {
-      "sha256": "fd7600675c62507ba61a828fba3d151b40fe8f5c7b8fe0ddce4688f73bb2b31d",
-      "build_context": "platform=windows,target=template_release,arch=x86_64,compiler=MSVC 19.36.32543,hfs=22.0.429,hapi_headers_sha256=0f8c511e35c188e472a2a903e0c18f52b162facc136d56f1611bad18e6332cbd"
-    },
-    "bin/libhego.linux.template_debug.x86_64.so": {
-      "sha256": "ddcb74c42117d9fe5e20bfd66f6d1e787b4a29018d7fb5a2c3173288a3836421",
-      "build_context": "platform=linux,target=template_debug,arch=x86_64,compiler=hego-linux-compat,hfs=hfs22.0.429,hapi_headers_sha256=0f8c511e35c188e472a2a903e0c18f52b162facc136d56f1611bad18e6332cbd"
-    },
-    "bin/libhego.linux.template_release.x86_64.so": {
-      "sha256": "bf640a0a4732cd7238a66ad76da127aa3062633222b4448ae9eeddd5deeebff5",
-      "build_context": "platform=linux,target=template_release,arch=x86_64,compiler=hego-linux-compat,hfs=hfs22.0.429,hapi_headers_sha256=0f8c511e35c188e472a2a903e0c18f52b162facc136d56f1611bad18e6332cbd"
+      "sha256": "7c20f3a9674618faf49119d3eb97a4bd0f9f0bf0ac6fa32f798083ee2125c2e9",
+      "build_context": "platform=windows,target=template_release,arch=x86_64,compiler=MSVC,hfs=22.0.429,hapi_headers_sha256=5ff6c095f34b18edf1b4300263324dbb060f3b9b60b5030da2a59aa0d699ebef"
     }
   }
 }
