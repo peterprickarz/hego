@@ -808,11 +808,19 @@ func _release_surface_cache() -> void:
 	_stats.erase("surface_writers")
 	_stats.erase("surface_cache_feedback")
 	if _surface_cache == null: return
+	# Clear RD texture parameters back to Godot's typed defaults before _surface_cache.release()
+	# resets texture_rd_rid on its Texture2DArrayRD/Texture2DRD wrappers (prevents 2DArray/2D
+	# mismatch errors and teardown crashes in Godot 4.8).
+	if _shader_material != null:
+		for param: String in ["vt_page_table", "vt_albedo", "vt_albedo_linear", "vt_albedo_anisotropic",
+				"vt_normal", "vt_normal_linear", "vt_normal_anisotropic",
+				"vt_height", "vt_height_linear", "vt_cover"]:
+			_shader_material.set_shader_parameter(param, null)
+		_shader_material.set_shader_parameter("vt_params", Vector4.ZERO)
 	_surface_cache.release()
 	_surface_cache = null
 	_stats.erase("surface_cache")
 	_cache_debug_texture = null
-	if _shader_material != null: _shader_material.set_shader_parameter("vt_params", Vector4.ZERO)
 
 ## The surface cache of this renderer, or null while it is disabled.
 func get_surface_cache() -> RefCounted:
@@ -1030,7 +1038,7 @@ func _surface_shader(creases: bool) -> Shader:
 ## custom light include) is not rewritten.
 static func _plain_shader_code() -> String:
 	var base_shader: Shader = load(SURFACE_SHADER_PATH)
-	return base_shader.code.replace('#include "', '#include "res://addons/strata/shaders/')
+	return base_shader.code.replace("\r\n", "\n").replace('#include "', '#include "res://addons/strata/shaders/')
 
 ## The current code of StrataRenderSettings.custom_light_include, or "" when there is
 ## none. Shaders are generated from _light_code_applied, which follows it.

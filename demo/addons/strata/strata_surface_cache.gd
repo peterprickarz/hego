@@ -426,6 +426,7 @@ var _globals_owner := false
 var _globals_checked := -1
 ## Last value sent per global parameter.
 var _published := {}
+var _streamed_warned := false
 var _timestamp_frame := 0
 
 
@@ -937,6 +938,13 @@ func unpublish() -> void:
 	if not _globals_owner or not _globals_ready(): return
 	_globals_owner = false
 	_set_global("strata_cache_surface", Vector4.ZERO)
+	# Clear global RD texture slots back to Godot's typed defaults before release() clears
+	# texture_rd_rid on the Texture2DArrayRD/Texture2DRD wrappers (otherwise Godot 4.8 logs
+	# expected: 2DArray / actual: 2D errors and can crash during teardown).
+	_set_global("strata_cache_page_table", null)
+	_set_global("strata_cache_albedo", null)
+	_set_global("strata_cache_normal", null)
+	_set_global("strata_cache_height", null)
 
 
 ## The global parameters exist when the project settings declare them with their current types
@@ -1026,6 +1034,12 @@ func _gather_material(material: ShaderMaterial) -> void:
 		var rids: Array[RID] = []
 		for i in 32:
 			var texture: Texture = list[i] if list is Array and i < list.size() and list[i] is Texture else null
+			if texture != null and texture.is_class("StreamedTexture2D"):
+				if not texture.resource_path.is_empty() and int(texture.call("get_max_lod_override")) != 0:
+					texture.call("set_max_lod_override", 0)
+				if not _streamed_warned:
+					_streamed_warned = true
+					push_warning("StrataSurfaceCache: terrain material uses StreamedTexture2D (%s); pinning max_lod_override=0 for compute baking. Import terrain textures as Texture2D." % texture.resource_path)
 			rids.append(texture.get_rid() if texture != null else RID())
 			identity.append(str(texture.get_rid().get_id()) if texture != null else "-")
 		maps[name] = rids
