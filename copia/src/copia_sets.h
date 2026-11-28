@@ -49,7 +49,7 @@ public:
             const godot::Dictionary &p_points, const godot::String &p_intent = "any");
     // Declares or updates a set's ownership metadata in sets/manifest.json ("generated" or
     // "authored", plus optional locked flag). Survives reindex() and empty sets.
-    static godot::Dictionary set_meta(const godot::String &p_directory, const godot::String &p_set,
+    static godot::Dictionary set_set_meta(const godot::String &p_directory, const godot::String &p_set,
             const godot::String &p_kind, bool p_locked = false);
     // {set_name: {kind: String, locked: bool}} for every manifest entry and every set on disk
     // (sets without a manifest entry default to generated, unlocked).

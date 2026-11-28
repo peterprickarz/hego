@@ -67,8 +67,8 @@ func run() -> void:
 	check(not bool(r2.ok), "authored apply into generated vegetation set is refused")
 
 	# 3. Declare empty authored set handplaced; survives reindex().
-	var m1: Dictionary = ClassDB.class_call_static("CopiaSets", "set_meta", scratch, "handplaced", "authored", false)
-	check(bool(m1.ok), "set_meta declares empty authored set handplaced")
+	var m1: Dictionary = ClassDB.class_call_static("CopiaSets", "set_set_meta", scratch, "handplaced", "authored", false)
+	check(bool(m1.ok), "set_set_meta declares empty authored set handplaced")
 	var reidx: Dictionary = ClassDB.class_call_static("CopiaSets", "reindex", scratch)
 	check(bool(reidx.ok), "reindex succeeds")
 	var meta: Dictionary = ClassDB.class_call_static("CopiaSets", "get_sets_meta", scratch)
@@ -122,15 +122,15 @@ func run() -> void:
 	check(int(after_undo.count) == 3, "all 3 points restored after undo")
 
 	# 7. Locked set refuses all writes and removal.
-	var lock_res: Dictionary = ClassDB.class_call_static("CopiaSets", "set_meta", scratch, "handplaced", "authored", true)
-	check(bool(lock_res.ok) and bool(lock_res.locked), "set_meta locks handplaced")
+	var lock_res: Dictionary = ClassDB.class_call_static("CopiaSets", "set_set_meta", scratch, "handplaced", "authored", true)
+	check(bool(lock_res.ok) and bool(lock_res.locked), "set_set_meta locks handplaced")
 	var locked_edit: Dictionary = ClassDB.class_call_static("CopiaSets", "edit_points", scratch, CELL, "handplaced", p_cell1, {}, "authored")
 	check(not bool(locked_edit.ok), "edit_points refused on locked set")
 	var locked_rm: Dictionary = ClassDB.class_call_static("CopiaSets", "remove_set_checked", scratch, "handplaced", "authored", false)
 	check(not bool(locked_rm.ok), "remove_set_checked refused on locked set")
 
 	# Unlock and verify remove_set_checked succeeds for authored, fails for generated.
-	ClassDB.class_call_static("CopiaSets", "set_meta", scratch, "handplaced", "authored", false)
+	ClassDB.class_call_static("CopiaSets", "set_set_meta", scratch, "handplaced", "authored", false)
 	var bad_rm: Dictionary = ClassDB.class_call_static("CopiaSets", "remove_set_checked", scratch, "handplaced", "generated", false)
 	check(not bool(bad_rm.ok), "remove_set_checked with generated intent refused on authored set")
 	var ok_rm: Dictionary = ClassDB.class_call_static("CopiaSets", "remove_set_checked", scratch, "handplaced", "authored", true)
