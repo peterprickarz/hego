@@ -70,7 +70,10 @@ and several stores in one cook.
   set `roots` adds to the set `roots`. Set names are 1 to 64 characters of `a-z`, `0-9` and `_`.
   A tool should write one set of its own, so clearing it never touches another tool's points.
 - **Transform.** The basis comes from `orient`, or else from `N` and `up`, or else it is the
-  identity, and is then scaled by `scale` and `pscale`; the exact rule is in Copia's design page.
+  identity, and is then scaled by `scale` and `pscale`. With `N` and `up`, the instance's Z axis
+  points along `N` (default `(0, 0, 1)`) and its Y axis as close to `up` (default `(0, 1, 0)`) as
+  that allows; parallel `N` and `up` give the identity. The scale multiplies the basis columns,
+  so it applies in the instance's own frame.
 - **Cells.** A point's cell follows from its position. A cell is named only to clear it.
 - **Other attributes.** An attribute the bridge does not know is ignored unless it is listed
   in the options below; a listed one is stored with every point and handed back to readers.

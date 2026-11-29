@@ -100,7 +100,7 @@ func _ready() -> void:
 		push_error(report.error)
 ```
 
-The attribute names are the ones in [the design page](../development/copia_design.md#point-attributes):
+The attribute names are
 `P` (origin), `orient` or `N` and `up` (orientation), `scale` and `pscale`, `object`, `set`, `Cd`
 (colour), `custom` (custom data) and `keep` (see [Run-time behaviour](#run-time-behaviour)). A point without a `set` is
 in the set `default`. Pass an array with one set name per point to fill several sets in one call.

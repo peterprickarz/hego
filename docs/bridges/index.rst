@@ -94,8 +94,7 @@ The ``next`` channel publishes matched packages from one source revision (each c
 For convenience, ``release-next-bundle`` packages ``hego/``, ``strata/``, ``hego_strata/``,
 and ``hego_terrain3d/`` together in one tree (Terrain3D itself is installed separately at
 ``addons/terrain_3d``; Copia and HEGo Copia are installed from ``copia-release-next`` and
-``hego-copia-release-next``). See :doc:`/development/packaging` for full manifest and release
-details.
+``hego-copia-release-next``).
 
 How Bridges Plug Into HEGo
 --------------------------

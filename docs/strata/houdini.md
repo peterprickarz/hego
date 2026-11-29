@@ -245,7 +245,7 @@ The material HDA works on the terrain's own lattice, up to 4097 samples per axis
 every output on exactly the lattice it receives; a 4097-sample cook takes about 75 s and
 about 12 GB of memory. The island sends it at the terrain's 1 m spacing (4097 samples); a
 lattice above 4097 samples per axis is cooked in overlapping tiles and published as one
-result (see [island material distribution](../development/island_material_distribution.md)).
+result.
 
 `HEGo_IslandErosion` footpath parameters:
 

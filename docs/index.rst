@@ -66,25 +66,3 @@ later; while they live in HEGo's ``next`` branch, their full documentation is ho
    :caption: Reference
 
    classes/index
-
-.. toctree::
-   :maxdepth: 1
-   :caption: Development Notes
-
-   development/testing
-   development/packaging
-   development/hda_parameter_support_plan
-   development/copia_design
-   development/godot_mcp
-   development/strata_regions_plan
-   development/terrain_renderer_regions
-   development/terrain_runtime
-   development/terrain_bulk
-   development/strata_integration_tests
-   development/terrain_shading
-   development/terrain_material_blending
-   development/terrain_macro
-   development/island_hda
-   development/island_material_distribution
-   development/island_benchmark
-   development/terrain_prototype

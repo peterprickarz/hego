@@ -69,8 +69,8 @@ published on matched branches so you can install only what your project uses:
    # Optional: Terrain3D bridge (install Terrain3D itself at addons/terrain_3d)
    git submodule add -b hego-terrain3d-release-next https://github.com/peterprickarz/hego.git addons/hego_terrain3d
 
-See :doc:`/bridges/index` for how these addons fit together, and
-:doc:`/development/packaging` for the ``release-next-bundle`` branch and native build receipts.
+See :doc:`/bridges/index` for how these addons fit together and for the
+``release-next-bundle`` branch.
 
 Your First Cook
 ---------------

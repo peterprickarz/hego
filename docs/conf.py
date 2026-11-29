@@ -11,7 +11,7 @@ extensions = [
     "myst_parser",
 ]
 
-# The Strata, Copia and development documents are Markdown.
+# The Strata and Copia documents are Markdown.
 source_suffix = {".rst": "restructuredtext", ".md": "markdown"}
 myst_heading_anchors = 3
 
@@ -23,6 +23,10 @@ exclude_patterns = [
     ".tmp_rst/**",
     ".tmp_gdscript_xml/**",
     "tools/**",
+    # Maintainer notes (plans, designs, benchmarks, test procedures). They stay in the
+    # repository for contributors but are not part of the published user documentation,
+    # so no published page may link to them.
+    "development/**",
 ]
 
 html_theme = "sphinx_rtd_theme"

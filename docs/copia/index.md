@@ -12,8 +12,8 @@ documentation live here.
 ```
 
 Pages: [Getting started](getting_started.md) (install, a first store, the demo scene),
-[Reference](reference.md) (every property and method), [Copia and Houdini](houdini.md) (the HEGo
-bridge) and the [design specification](../development/copia_design.md).
+[Reference](reference.md) (every property and method) and [Copia and Houdini](houdini.md) (the
+HEGo bridge).
 
 ## Who needs it
 
