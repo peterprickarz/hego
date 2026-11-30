@@ -112,8 +112,10 @@ static func write_routes(host: Node, routes: Dictionary, options := {}) -> Dicti
 	var write_options := {"extra": PackedStringArray(options.get("extra_attributes", PackedStringArray()))}
 	var by_store := {}  # store path from the scene root -> {store, attributes}
 	for path: String in routes:
-		# A route without points has nothing to write and needs no store.
-		if _row_count(routes[path]) == 0:
+		# Houdini pads placement attributes onto other output points in the same
+		# part. A group containing only graph or mesh points needs no Copia store.
+		if not _needs_store(routes[path]):
+			report.skipped_count += _row_count(routes[path])
 			continue
 		var found := resolve_store(host, path)
 		if found.store == null:
@@ -195,6 +197,19 @@ static func _row_count(columns: Dictionary) -> int:
 	for name: String in columns:
 		return columns[name].size()
 	return 0
+
+
+static func _needs_store(columns: Dictionary) -> bool:
+	for object: Variant in columns.get(OBJECT_ATTRIB, []):
+		if object != null and str(object) != "":
+			return true
+	for flag: Variant in columns.get(CLEAR_ATTRIB, []):
+		if flag == null:
+			continue
+		# Keep malformed Copia columns on the normal conversion/diagnostic path.
+		if typeof(flag) not in [TYPE_BOOL, TYPE_INT, TYPE_FLOAT] or float(flag) == 1.0:
+			return true
+	return false
 
 
 ## Writes the points in [param attributes] into [param store]:

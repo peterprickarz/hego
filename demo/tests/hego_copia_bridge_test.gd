@@ -193,6 +193,7 @@ func run() -> void:
 	test_spawn_clear()
 	test_write_routes()
 	test_routing_and_blank()
+	test_mixed_graph_and_placements()
 	test_extra_attributes()
 	test_build_points()
 	test_round_trip()
@@ -371,6 +372,20 @@ func test_routing_and_blank() -> void:
 		"Group/StoreB": attributes_of([{"P": Vector3(8, 0, 8), "hegocopia_object": tree_path, "hegocopia_set": "routed"}])})
 	check(routed.stores.keys() == ["Group/StoreB"] and routed.errors.size() == 1 and "2 CopiaStore3D" in str(routed.errors) and points_of(store_a).size() == a_count and points_of(store_b).size() == b_count + 1,
 		"write_routes: the blank route is an error and writes nothing, the named one is written (%s)" % [routed])
+
+
+## Merged graph points receive Houdini's default values for the placement columns.
+func test_mixed_graph_and_placements() -> void:
+	var mixed := attributes_of([
+		{"P": Vector3.ZERO, "hego_graph": 1, "hegocopia_store": "", "hegocopia_object": "", "hegocopia_clear": 0},
+		{"P": Vector3.LEFT, "hego_graph": 1},
+		{"P": Vector3.ZERO, "hegocopia_store": "StoreA", "hegocopia_set": "mixed", "hegocopia_cell": "0_0", "hegocopia_clear": 1},
+		{"P": Vector3.ONE, "hegocopia_store": "Group/StoreB", "hegocopia_set": "mixed", "hegocopia_object": tree_path},
+	])
+	var report: Dictionary = OutputScript.write_routes(host, OutputScript.split_routes(mixed))
+	check(report.errors.is_empty() and report.warnings.is_empty() and report.stores.size() == 2, "mixed graph: only named placement routes need a store: %s" % [report])
+	check(report.point_count == 1 and report.clear_count == 1 and report.skipped_count == 2, "mixed graph: two guides skipped, clear and instance retained")
+	check(count_of(store_b, "mixed", "0_0") == 1, "mixed graph: instance written to its named store")
 
 
 func test_extra_attributes() -> void:
