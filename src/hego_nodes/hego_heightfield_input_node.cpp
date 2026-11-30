@@ -421,6 +421,41 @@ static void apply_prim_attributes(const HAPI_Session *session, HAPI_NodeId volum
 	}
 }
 
+// A ready session does not guarantee this SOP has published a volume. In
+// Session Sync, a manual Houdini update can leave a newly created SOP uncooked.
+// HAPI 22 can terminate the server when asked for volume data on an absent part.
+static bool read_input_volume(const HAPI_Session *session, HAPI_NodeId node,
+		const godot::String &field, HAPI_VolumeInfo &info, godot::String &error)
+{
+	const godot::String location = godot::vformat("%s on SOP %d", field, node);
+	HAPI_GeoInfo geo = HoudiniApi::GeoInfo_Create();
+	HAPI_Result result = HoudiniApi::GetGeoInfo(session, node, &geo);
+	if (result != HAPI_RESULT_SUCCESS) {
+		error = godot::vformat("Could not read geometry for %s (HAPI result %d)", location, int(result));
+		return false;
+	}
+	if (geo.partCount != 1) {
+		error = godot::vformat("Expected one cooked heightfield part for %s, got %d. In Session Sync, select Auto Update in Houdini and recook.", location, geo.partCount);
+		return false;
+	}
+	HAPI_PartInfo part = HoudiniApi::PartInfo_Create();
+	result = HoudiniApi::GetPartInfo(session, geo.nodeId, 0, &part);
+	if (result != HAPI_RESULT_SUCCESS) {
+		error = godot::vformat("Could not read part 0 for %s (HAPI result %d)", location, int(result));
+		return false;
+	}
+	if (part.id != 0 || part.type != HAPI_PARTTYPE_VOLUME) {
+		error = godot::vformat("Expected a cooked volume for %s, got part %d of type %d. In Session Sync, select Auto Update in Houdini and recook.", location, part.id, int(part.type));
+		return false;
+	}
+	result = HoudiniApi::GetVolumeInfo(session, geo.nodeId, part.id, &info);
+	if (result != HAPI_RESULT_SUCCESS) {
+		error = godot::vformat("Could not read the volume for %s (HAPI result %d)", location, int(result));
+		return false;
+	}
+	return true;
+}
+
 static bool commit_layer_to_node(const HAPI_Session *session, const HAPI_Transform &volume_transform, const std::string &layer_name,
 		const std::vector<float> &input_values, const godot::Dictionary &attrs, HAPI_NodeId target_node, bool write_volvis = false)
 {
@@ -432,27 +467,11 @@ static bool commit_layer_to_node(const HAPI_Session *session, const HAPI_Transfo
 		return false;
 	}
 
-	HAPI_GeoInfo geo_info = HoudiniApi::GeoInfo_Create();
-	HoudiniApi::GeoInfo_Init(&geo_info);
-	if (HoudiniApi::GetGeoInfo(session, target_node, &geo_info) != HAPI_RESULT_SUCCESS)
-	{
-		HEGo::Util::Log::error(HEGo::Util::Log::Category::INPUT, "Failed fetching geo info for layer: " + godot::String(layer_name.c_str()));
-		return false;
-	}
-
-	HAPI_PartInfo part_info = HoudiniApi::PartInfo_Create();
-	HoudiniApi::PartInfo_Init(&part_info);
-	if (HoudiniApi::GetPartInfo(session, geo_info.nodeId, 0, &part_info) != HAPI_RESULT_SUCCESS)
-	{
-		HEGo::Util::Log::error(HEGo::Util::Log::Category::INPUT, "Failed fetching part info for layer: " + godot::String(layer_name.c_str()));
-		return false;
-	}
-
 	HAPI_VolumeInfo volume_info = HoudiniApi::VolumeInfo_Create();
-	HoudiniApi::VolumeInfo_Init(&volume_info);
-	if (HoudiniApi::GetVolumeInfo(session, geo_info.nodeId, 0, &volume_info) != HAPI_RESULT_SUCCESS)
+	godot::String volume_error;
+	if (!read_input_volume(session, target_node, godot::String(layer_name.c_str()), volume_info, volume_error))
 	{
-		HEGo::Util::Log::error(HEGo::Util::Log::Category::INPUT, "Failed fetching volume info for layer: " + godot::String(layer_name.c_str()));
+		HEGo::Util::Log::error(HEGo::Util::Log::Category::INPUT, volume_error);
 		return false;
 	}
 
@@ -907,7 +926,7 @@ godot::Ref<HEGoTask> HEGoHeightfieldInputNode::set_fields(godot::Array source_fi
 				const auto fail_upload = [&](const godot::String &message) -> godot::Variant {
 					const godot::String detail = HEGo::Util::Hapi::get_last_error(session).c_str();
 					if (new_object >= 0 && session->id == expected_session.id && session->type == expected_session.type) HoudiniApi::DeleteNode(session, new_object);
-					HEGo::Util::Task::fail(task, message + godot::String(": ") + detail);
+					HEGo::Util::Task::fail(task, detail.is_empty() ? message : message + godot::String(": ") + detail);
 					return godot::Variant();
 				};
 				const auto cook = [&](HAPI_NodeId id) {
@@ -925,8 +944,10 @@ godot::Ref<HEGoTask> HEGoHeightfieldInputNode::set_fields(godot::Array source_fi
 					if (HoudiniApi::CreateHeightfieldInputVolumeNode(session, new_object, &volume, field.name.c_str(), field.grid.width, field.grid.height, 1.0f) != HAPI_RESULT_SUCCESS || !cook(volume)) {
 						return fail_upload("Could not create heightfield volume " + godot::String(field.name.c_str()));
 					}
-					HAPI_VolumeInfo info{};
-					if (HoudiniApi::GetVolumeInfo(session, volume, 0, &info) != HAPI_RESULT_SUCCESS) return fail_upload("Could not query replacement volume information");
+					HAPI_VolumeInfo info = HoudiniApi::VolumeInfo_Create();
+					const godot::String field_grid = godot::vformat("%s (%d x %d)", godot::String(field.name.c_str()), field.grid.width, field.grid.height);
+					godot::String volume_error;
+					if (!read_input_volume(session, volume, field_grid, info, volume_error)) return fail_upload(volume_error);
 					info.xLength = field.grid.width;
 					info.yLength = field.grid.height;
 					info.zLength = 1;
