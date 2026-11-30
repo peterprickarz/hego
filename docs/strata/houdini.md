@@ -47,6 +47,11 @@ panel's **Auto Cook**, and cooks only when you press **Recook** or call `cook()`
 also strict: an input layer that is missing or cannot be sent fails the whole cook rather
 than being skipped.
 
+For a terrain upload over Session Sync, select **Auto Update** in Houdini. In **Manual**
+mode Houdini can report that a cook finished before its heightfield volume is ready.
+HEGo then reports the source layer path, field and grid dimensions, and keeps the previous
+input and output. Switch to **Auto Update** and press **Recook** in the HEGo panel.
+
 ## What the HDA receives
 
 Each channel arrives as a scalar heightfield volume named after the channel, together with

@@ -121,8 +121,12 @@ or has several, the points that name none are not written and the cook reports a
 other points of that cook are still written. A path to a node that is not a store is an error as
 well.
 
+When an HDA merges placement rows with graph guides, Copia resolves a store for rows
+that have an object path or a clear flag of 1. Guide points with blank placement attributes
+count as skipped, including in scenes with several stores.
+
 **Name the store with a parameter.** The HDA's author adds a string parameter, here `store`,
-and copies it onto every output point, spawned points and clear points alike, with one line in
+and copies it onto each spawned point and each clear point, with one line in
 each wrangle that writes them:
 
 ```c
