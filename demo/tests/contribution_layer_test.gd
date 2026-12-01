@@ -244,27 +244,36 @@ func persistence(scene: Node3D) -> void:
 	await process_frame
 	check(contribute(a, rivers, river(Rect2i(10, 10, 40, 40), -2.0, 0.5)).ok and contribute(b, rivers, river(Rect2i(300, 300, 40, 40), -3.0)).ok, "two saved contributions")
 	var folder := StrataStorage.contributions_directory(terrain, rivers)
-	var a_path := folder.path_join(StrataStorage.contribution_file_name("SavedA"))
-	var b_path := folder.path_join(StrataStorage.contribution_file_name("SavedB"))
 	var manifest_path := StrataStorage.contribution_manifest_path(terrain, rivers)
-	check(FileAccess.file_exists(a_path) and FileAccess.file_exists(b_path) and FileAccess.file_exists(manifest_path), "each contributor has a file and the set a manifest")
+	var a_path: String = rivers.contributions["SavedA"].resource_path
+	var b_path: String = rivers.contributions["SavedB"].resource_path
+	check(a_path.get_base_dir() == folder and FileAccess.file_exists(a_path) and FileAccess.file_exists(b_path) and FileAccess.file_exists(manifest_path), "each contributor revision has its own file and the set a manifest")
 	check(not FileAccess.file_exists(StrataStorage.field_path(terrain, rivers, "height")), "the merged channel is never serialized")
 	var a_bytes := _bytes(a_path)
 	check(contribute(b, rivers, river(Rect2i(310, 300, 40, 40), -3.0)).ok, "B recooks")
-	check(_bytes(a_path) == a_bytes and rivers.contributions["SavedA"].saved_revision == 1 and rivers.contributions["SavedB"].saved_revision == 2, "only the changed contributor's file is rewritten")
+	var b2_path: String = rivers.contributions["SavedB"].resource_path
+	check(_bytes(a_path) == a_bytes and rivers.contributions["SavedA"].resource_path == a_path and rivers.contributions["SavedB"].saved_revision == 2, "the other contributor's file is untouched")
+	check(b2_path != b_path and FileAccess.file_exists(b2_path) and not FileAccess.file_exists(b_path), "a new revision gets a new file; the superseded one is removed after the manifest moved on")
 	var manifest: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
-	check(int(manifest.contributions.SavedB.revision) == 2 and int(manifest.contributions.SavedA.revision) == 1 and int(manifest.format_version) == StrataStorage.CONTRIBUTION_FORMAT, "the manifest records each contributor's revision")
+	check(int(manifest.contributions.SavedB.revision) == 2 and String(manifest.contributions.SavedB.file) == b2_path.get_file() and int(manifest.contributions.SavedA.revision) == 1 and int(manifest.format_version) == StrataStorage.CONTRIBUTION_FORMAT, "the manifest records each contributor's file and revision")
+	var disk_height := merged(rivers, "height", Rect2i(0, 0, 512, 512))
 
-	# A failed contributor write keeps the previous file and manifest.
-	var blocker := ProjectSettings.globalize_path(b_path.get_basename() + StrataStorage.TEMPORARY_SUFFIX)
+	# A failed manifest publication: the new revision stays in memory, unsaved; disk keeps the
+	# previous generation, and the file written for the new revision is removed again.
+	var blocker := ProjectSettings.globalize_path(manifest_path + "~")
 	DirAccess.make_dir_absolute(blocker)
-	var b_file := _bytes(b_path)
 	var manifest_text := FileAccess.get_file_as_string(manifest_path)
+	var files_before := DirAccess.get_files_at(folder)
 	var blocked := contribute(b, rivers, river(Rect2i(320, 300, 40, 40), -3.0))
-	check(blocked.ok and String(blocked.message).contains("not saved") and rivers.procedural_status.contains("NOT SAVED"), "a failed save is reported, the publication stands")
-	check(_bytes(b_path) == b_file and FileAccess.get_file_as_string(manifest_path) == manifest_text, "the previous file and manifest are kept")
+	check(blocked.ok and String(blocked.message).contains("not saved") and rivers.procedural_status.contains("NOT SAVED") and rivers.contributions["SavedB"].revision == 3 and rivers.contributions["SavedB"].saved_revision != 3, "a failed save is reported, the newer publication stays in memory as unsaved")
+	check(FileAccess.get_file_as_string(manifest_path) == manifest_text and DirAccess.get_files_at(folder) == files_before and _bytes(a_path) == a_bytes and FileAccess.file_exists(b2_path), "the previous manifest and every file it names are kept; no unpublished file remains")
+	var previous := make_terrain(scene, 512.0, STORAGE)
+	await process_frame
+	check((previous.rivers as StrataLayer).contributions.size() == 2 and (previous.rivers as StrataLayer).contributions.SavedB.revision == 2 and merged(previous.rivers, "height", Rect2i(0, 0, 512, 512)) == disk_height, "a reload after the failure gets the previous valid generation")
+	previous.terrain.free()
 	DirAccess.remove_absolute(blocker)
-	check(StrataStorage.save_layers(terrain).ok and int((JSON.parse_string(FileAccess.get_file_as_string(manifest_path)) as Dictionary).contributions.SavedB.revision) == 3, "saving the layers writes the contributor that was not saved")
+	check(StrataStorage.save_layers(terrain).ok and int((JSON.parse_string(FileAccess.get_file_as_string(manifest_path)) as Dictionary).contributions.SavedB.revision) == 3 and rivers.contributions["SavedB"].saved_revision == 3, "saving the layers publishes the unsaved revision")
+	check(_bytes(a_path) == a_bytes and not FileAccess.file_exists(b2_path), "the retry rewrites only the unsaved contributor")
 
 	var reference_height := merged(rivers, "height", Rect2i(0, 0, 512, 512))
 	var reference_mask := merged(rivers, "mask", Rect2i(0, 0, 512, 512))
@@ -283,11 +292,24 @@ func persistence(scene: Node3D) -> void:
 	var props := {}
 	for property in reloaded.get_property_list(): props[property.name] = property.usage
 	check(not (int(props.procedural_fields) & PROPERTY_USAGE_STORAGE) and not (int(props.contributions) & PROPERTY_USAGE_STORAGE), "with storage, neither the merged result nor the contributions are saved in the scene")
+	check(StrataStorage.save_procedural_fields(again.terrain, reloaded).ok and not FileAccess.file_exists(StrataStorage.field_path(again.terrain, reloaded, "height")), "save_procedural_fields routes a contribution layer to its contributions")
 	check(contribute(a, reloaded, river(Rect2i(10, 10, 40, 40), -2.0, 0.5)).ok and contribute(b, reloaded, river(Rect2i(320, 300, 40, 40), -3.0)).ok and not reloaded.procedural_stale, "recooking every contributor makes the layer current")
+	var last_b: String = reloaded.contributions["SavedB"].resource_path
 	again.terrain.free()
 
+	# A manifest whose revision does not match its file is refused, not silently accepted.
+	var good_manifest := FileAccess.get_file_as_string(manifest_path)
+	var tampered: Dictionary = JSON.parse_string(good_manifest)
+	tampered.contributions.SavedA.revision = int(tampered.contributions.SavedA.revision) + 1
+	var writer := FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(JSON.stringify(tampered)); writer.close()
+	var mismatched := make_terrain(scene, 512.0, STORAGE)
+	await process_frame
+	check((mismatched.rivers as StrataLayer).contributions.is_empty() and (mismatched.rivers as StrataLayer).procedural_status.contains("not loaded"), "a revision mismatch between manifest and file fails the whole set")
+	mismatched.terrain.free()
+	writer = FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(good_manifest); writer.close()
+
 	# Damaged storage: a missing contributor file loads nothing rather than a partial merge.
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(b_path))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(last_b))
 	var damaged := make_terrain(scene, 512.0, STORAGE)
 	await process_frame
 	check((damaged.rivers as StrataLayer).contributions.is_empty() and (damaged.rivers as StrataLayer).procedural_status.contains("missing"), "a missing contributor file fails the whole set loudly")
