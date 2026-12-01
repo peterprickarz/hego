@@ -60,7 +60,7 @@ func contribute(host: Node, layer: StrataLayer, fields: Array) -> Dictionary:
 
 const BAKE := {"cell_masks": true, "channels": ["mask"]}
 
-func make_terrain(parent: Node, storage: String) -> Dictionary:
+func make_terrain(parent: Node, storage: String, rivers_id: String = "") -> Dictionary:
 	var terrain := StrataTerrain3D.new()
 	terrain.name = "Terrain"
 	terrain.base_bounds = Rect2(0, 0, 512, 512)
@@ -75,6 +75,7 @@ func make_terrain(parent: Node, storage: String) -> Dictionary:
 		for x in range(129): heights.set_pixel(x, z, Color(10.0 + 2.0 * sin(x * 0.11) * cos(z * 0.07), 0, 0, 1))
 	base.data.patch_dense(&"height", Vector2i.ZERO, heights)
 	var rivers := StrataLayer.new(); rivers.name = "Rivers"; rivers.procedural = true
+	if not rivers_id.is_empty(): rivers.layer_id = rivers_id
 	rivers.contribution_spacing = 1.0
 	rivers.contribution_rules = {"height": {"merge": "min", "composition": "add"}, "mask": {"merge": "max", "composition": "replace"}, "hole": {"merge": "max", "composition": "replace"}}
 	terrain.add_child(rivers)
@@ -253,11 +254,12 @@ func directory_bake(scene: Node3D) -> void:
 	check(equals_full_bake(terrain, data, "before the reload"), "the published state equals a full bake before the reload")
 	var reference_coarse := data.coarse_maps.duplicate()
 	var reference_extrema := data.region_extrema.duplicate()
+	var rivers_id := rivers.layer_id
 	terrain.free()
 	a.free(); b.free()
 
 	# Reload: the persisted manifest names the updated files.
-	var again := make_terrain(scene, STORAGE)
+	var again := make_terrain(scene, STORAGE, rivers_id)
 	await process_frame
 	var reloaded: StrataRuntimeData = (again.terrain as StrataTerrain3D).runtime_data
 	check(reloaded != null and not reloaded.region_files.is_empty() and reloaded.coarse_maps == reference_coarse and reloaded.region_extrema == reference_extrema, "the reloaded manifest names the updated files, coarse maps and extrema")

@@ -38,6 +38,10 @@ var status := ""
 ## Runtime only: the revision last written to (or read from) the storage directory, -1 when
 ## none; [StrataStorage] writes a contribution only when this differs from [member revision].
 var saved_revision := -1
+## Runtime only: instance id of the node that cooked this contribution in this session (0 when
+## unknown, e.g. after loading). Unlike [member producer_path] it survives renaming and moving
+## that node, so a duplicate of a renamed producer is still told apart from the original.
+var producer_instance := 0
 
 func _init() -> void:
 	resource_local_to_scene = true

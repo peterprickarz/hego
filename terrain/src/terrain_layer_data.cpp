@@ -56,6 +56,7 @@ void StrataLayerData::_bind_methods() {
     ClassDB::bind_method(D_METHOD("get_owned_rect", "channel"), &StrataLayerData::get_owned_rect);
     ClassDB::bind_method(D_METHOD("get_owned_tiles", "channel"), &StrataLayerData::get_owned_tiles);
     ClassDB::bind_method(D_METHOD("merge_tiles", "channel", "sources", "offsets", "rule", "tiles"), &StrataLayerData::merge_tiles);
+    ClassDB::bind_method(D_METHOD("take_tiles", "channel", "source", "tiles", "apply"), &StrataLayerData::take_tiles, DEFVAL(true));
     ClassDB::bind_static_method("StrataLayerData", D_METHOD("validate_dense", "image", "ownership"), &StrataLayerData::validate_dense, DEFVAL(Ref<Image>()));
     ClassDB::bind_static_method("StrataLayerData", D_METHOD("pack_material_weights", "images", "weights_format"), &StrataLayerData::pack_material_weights, DEFVAL(int64_t(Image::FORMAT_RGBAF)));
     ClassDB::bind_static_method("StrataLayerData", D_METHOD("pack_material_weights_sparse", "images", "weights_format"), &StrataLayerData::pack_material_weights_sparse, DEFVAL(int64_t(Image::FORMAT_RGBAF)));
@@ -823,6 +824,121 @@ Dictionary StrataLayerData::merge_tiles(StringName p_channel, const Array &p_sou
     result["message"] = String("Merged ") + String::num_int64(int64_t(keys.size())) + " tiles, " + String::num_int64(changed.size()) + " changed";
     result["changed"] = changed;
     result["owned"] = owned_total;
+    if (!changed.is_empty()) {
+        mark_channel_changed(name);
+    }
+    return result;
+}
+
+Dictionary StrataLayerData::take_tiles(StringName p_channel, const Ref<StrataLayerData> &p_source, const Array &p_tiles, bool p_apply) {
+    Dictionary result;
+    result["ok"] = false;
+    result["changed"] = Array();
+    const String name = p_channel;
+    const auto fail = [&result](const String &p_message) {
+        result["message"] = p_message;
+        return result;
+    };
+    if (name.is_empty()) {
+        return fail("Taking tiles needs a channel name");
+    }
+    if (p_source.is_null()) {
+        return fail("Taking tiles needs a source resource");
+    }
+    StrataLayerData *source = p_source.ptr();
+    if (source == this) {
+        return fail("A resource cannot take tiles from itself");
+    }
+    const int format = format_of(name);
+    if (source->format_of(name) != format) {
+        return fail("Source and target store the channel in different formats");
+    }
+    constexpr int32_t min_tile = std::numeric_limits<int32_t>::min() / TILE_SIZE;
+    constexpr int32_t max_tile = std::numeric_limits<int32_t>::max() / TILE_SIZE;
+    std::set<TileKey> keys;
+    for (int64_t index = 0; index < p_tiles.size(); ++index) {
+        const Variant entry = p_tiles[index];
+        if (entry.get_type() != Variant::VECTOR2I) {
+            return fail("Tiles must be Vector2i tile coordinates");
+        }
+        const Vector2i key = entry;
+        if (key.x < min_tile || key.x > max_tile || key.y < min_tile || key.y > max_tile) {
+            return fail("Tile coordinates exceed the signed sample index range");
+        }
+        keys.insert(TileKey(key.x, key.y));
+    }
+    const auto source_channel = source->channels.find(name);
+    const Channel *incoming_tiles = source_channel == source->channels.end() ? nullptr : &source_channel->second;
+    const auto target_channel = channels.find(name);
+    const Channel *current_tiles = target_channel == channels.end() ? nullptr : &target_channel->second;
+    // The retained size afterwards: listed tiles count as the source holds them.
+    int64_t after = retained_bytes();
+    for (const TileKey &key : keys) {
+        const bool here = current_tiles != nullptr && current_tiles->find(key) != current_tiles->end();
+        bool there = false;
+        if (incoming_tiles != nullptr) {
+            const auto found = incoming_tiles->find(key);
+            there = found != incoming_tiles->end() && found->second.owned_count > 0;
+        }
+        after += (there ? tile_bytes(format) : 0) - (here ? tile_bytes(format) : 0);
+    }
+    if (after > MERGE_BUDGET_BYTES) {
+        return fail("Taken tiles exceed the 512 MiB retained tile budget");
+    }
+    if (!p_apply) {
+        result["ok"] = true;
+        result["message"] = String("Can take ") + String::num_int64(int64_t(keys.size())) + " tiles";
+        return result;
+    }
+    Array changed;
+    for (const TileKey &key : keys) {
+        Tile *incoming = nullptr;
+        if (source_channel != source->channels.end()) {
+            const auto found = source_channel->second.find(key);
+            if (found != source_channel->second.end() && found->second.owned_count > 0) {
+                incoming = &found->second;
+            }
+        }
+        auto target = channels.find(name);
+        if (incoming == nullptr) {
+            if (target != channels.end()) {
+                const auto found = target->second.find(key);
+                if (found != target->second.end()) {
+                    target->second.erase(found);
+                    changed.push_back(Vector2i(key.first, key.second));
+                }
+            }
+            continue;
+        }
+        Channel &channel = channels[name];
+        const auto found = channel.find(key);
+        if (found != channel.end()) {
+            if (found->second == *incoming) {
+                continue;
+            }
+            found->second = std::move(*incoming);
+        } else {
+            channel.emplace(key, std::move(*incoming));
+        }
+        changed.push_back(Vector2i(key.first, key.second));
+    }
+    // The source keeps none of the listed tiles (moved ones are no longer valid there).
+    if (source_channel != source->channels.end()) {
+        for (const TileKey &key : keys) {
+            source_channel->second.erase(key);
+        }
+        if (source_channel->second.empty()) {
+            source->channels.erase(source_channel);
+        }
+        source->mark_channel_changed(name);
+    }
+    const auto target = channels.find(name);
+    if (target != channels.end() && target->second.empty()) {
+        channels.erase(target);
+    }
+    result["ok"] = true;
+    result["message"] = String("Took ") + String::num_int64(int64_t(keys.size())) + " tiles, " + String::num_int64(changed.size()) + " changed";
+    result["changed"] = changed;
     if (!changed.is_empty()) {
         mark_channel_changed(name);
     }

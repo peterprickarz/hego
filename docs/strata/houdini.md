@@ -177,7 +177,12 @@ covers; the other rivers are not recooked or republished.
 Every node contributes under a persistent identity kept in its metadata
 (`hegostrata_contributor_id`, saved with the scene), so renaming or moving the node still
 replaces its own contribution. A duplicated node gets a new identity the first time it
-cooks. An explicit-empty result removes the node's contribution. Deleting a node does
+cooks, also when the original was renamed or moved before it was duplicated: in the session
+that cooked it the original is known by instance, and after a reload the editor binds each
+contribution to the one node carrying its identity. If two nodes carry one identity and
+neither can be told to be the original, their cooks are refused (the contribution stays)
+until the copy's `hegostrata_contributor_id` metadata is cleared. An explicit-empty result
+removes the node's contribution. Deleting a node does
 **not** remove its contribution on its own (a scene unload removes nodes too); the action that
 deletes a producer calls `HEGoStrataOutput.retire(host)`, or
 `StrataContributions.remove(layer, key)` with the node's metadata value as key. For a quick

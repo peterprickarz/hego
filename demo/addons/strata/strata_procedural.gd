@@ -209,8 +209,12 @@ static func create_snapshot(layer: StrataLayer, mode: String = "cumulative", opt
 		var basis := Transform2D(Vector2(step_x.x, step_x.z), Vector2(step_y.x, step_y.z), Vector2(origin.x, origin.z))
 		var minimum := Vector2i.ZERO
 		var maximum := imported.resolution - Vector2i.ONE if imported != null else Vector2i.ZERO
-		var owned_rect := storage.get_owned_rect(StringName(name)) if mode == "raw" and imported == null else Rect2i()
-		if mode == "raw" and imported == null:
+		# A contribution layer's merged field spans its lattice from index 0 to its last owned
+		# tile; a raw read covers only the samples its contributions own, so a small patch far
+		# from the lattice origin stays a small snapshot.
+		var compact := mode == "raw" and (imported == null or layer.is_contribution_layer())
+		var owned_rect := storage.get_owned_rect(StringName(name)) if compact else Rect2i()
+		if compact:
 			if owned_rect.has_area():
 				minimum = owned_rect.position; maximum = owned_rect.end - Vector2i.ONE
 			elif storage.get_channel_names().has(name):
