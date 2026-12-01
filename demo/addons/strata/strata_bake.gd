@@ -172,7 +172,8 @@ static func compile(terrain: StrataTerrain3D, options: Dictionary = {}) -> Dicti
 		if space >= 0 and planned_disk > space: return _error("Requested region files (%d bytes) exceed the free space of the target drive (%d bytes)" % [planned_disk, space])
 	var stale: PackedStringArray = []
 	for layer in terrain.get_layers():
-		if layer.enabled and layer.procedural and (layer.procedural_stale or layer.procedural_fields.is_empty()):
+		# A contribution layer without contributions is a legitimate empty result.
+		if layer.enabled and layer.procedural and (layer.procedural_stale or (layer.procedural_fields.is_empty() and not layer.is_contribution_layer())):
 			stale.append(String(layer.name))
 	if not stale.is_empty() and not options.get("allow_stale_procedural", false):
 		return _error("Stale or uncooked procedural layers: %s. Recook them, or pass allow_stale_procedural to bake their cached results." % ", ".join(stale))

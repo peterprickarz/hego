@@ -474,6 +474,9 @@ func _process(delta: float) -> void:
 ## the editor and at runtime alike; call it directly to check at once.
 func check_procedural_sources() -> void:
 	for layer in get_layers():
+		if layer.is_contribution_layer():
+			StrataContributions.check_sources(layer)
+			continue
 		if layer.procedural and not layer.procedural_stale and not layer.source_tokens.is_empty() and not layer.sources_current():
 			layer.mark_stale("An input layer changed since this result was cooked; explicit recook required")
 

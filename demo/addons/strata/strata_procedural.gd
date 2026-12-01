@@ -340,6 +340,7 @@ static func begin_transaction(host: Node, producer: String, targets: Array, inpu
 		if not is_instance_valid(layer) or not layer.is_inside_tree() or not layer.get_parent() is StrataTerrain3D or not layer.procedural:
 			return _error("Every target must be an explicitly procedural terrain layer")
 		if not layer.data.get_channel_names().is_empty(): return _error("A procedural target contains manual data; move those edits to a manual layer")
+		if layer.is_contribution_layer(): return _error("%s is a contribution layer; publish to it as a contribution (StrataContributions)" % layer.name)
 		var identity := layer.ensure_identity()
 		for sibling in (layer.get_parent() as StrataTerrain3D).get_layers():
 			if sibling != layer and sibling.ensure_identity() == identity: return _error("Duplicate persistent layer identity in one terrain")

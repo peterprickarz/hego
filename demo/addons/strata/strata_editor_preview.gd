@@ -1183,70 +1183,119 @@ func _current(gens: Dictionary, cls: String) -> bool:
 	return int(gens.get(cls, -1)) == int(_gen.get(cls, 0))
 
 func refresh_region(point: Vector2, radius: float, native_spacing: float, channel: StringName = &"height", was_current: bool = false) -> void:
-	# Only a dab that began on the current complete surface may update the caches.
-	# A queued cutoff/configuration/external edit must first compose the full view.
+	var step := terrain.region_spacing if is_instance_valid(terrain) else 0.0
+	var margin := radius + maxf(step * 2.0, native_spacing * 2.0)
+	var area := Rect2(point - Vector2.ONE * margin, Vector2.ONE * margin * 2.0)
+	if not _patch_areas([area], PackedStringArray([String(channel)]), was_current): return
+	if is_instance_valid(renderer):
+		if terrain.editor_show_channel and channel == terrain.override_channel and not _refresh_channel_area(area): _refresh_channel()
+		if terrain.show_overrides: renderer.set_ownership_overlay(_cutoff, terrain.override_channel)
+
+## A local change that is not a brush dab, such as a procedural contribution
+## ([StrataContributions]): the samples of [param channels] changed only inside [param areas]
+## (terrain-local rectangles, typically one per changed 256-sample tile, already grown by the
+## producer's sample reach). Each class those channels feed is recomposed only in the texel
+## rectangles of the regions the areas touch (the union of the areas within each region, never
+## one rectangle enclosing all of them), in the far-level maps of far regions they touch and in the
+## coarse texels under them; cache entries of untouched regions, and stale entries (left to the
+## pump), keep their generation. Like [method refresh_region] it needs [param was_current] from
+## [method can_patch_region] called before the change; otherwise, or when a class cannot be
+## patched, the affected classes are recomposed by a refresh. Returns whether it patched.
+func refresh_areas(areas: Array, channels: PackedStringArray, was_current: bool) -> bool:
+	var step := terrain.region_spacing if is_instance_valid(terrain) else 0.0
+	var grown: Array[Rect2] = []
+	for area: Rect2 in areas:
+		if area.is_finite(): grown.append(area.grow(maxf(step, 0.0) * 2.0))
+	if not _patch_areas(grown, channels, was_current): return false
+	_area_refreshes += 1
+	_last_area_count = grown.size()
+	if is_instance_valid(renderer):
+		if terrain.editor_show_channel and channels.has(String(terrain.override_channel)):
+			for area in grown:
+				if not _refresh_channel_area(area):
+					_refresh_channel()
+					break
+		if terrain.show_overrides: renderer.set_ownership_overlay(_cutoff, terrain.override_channel)
+	return true
+
+## Patches every class [param channels] feed over [param areas] (see [method refresh_areas]).
+## Only a change that began on the current complete surface may update the caches; a queued
+## cutoff/configuration/external edit must first compose the full view. False (with a refresh
+## queued) when the caches could not be patched.
+func _patch_areas(areas: Array, channels: PackedStringArray, was_current: bool) -> bool:
 	var patchable := _patchable
 	_patchable = {}
 	var step := terrain.region_spacing if is_instance_valid(terrain) else 0.0
 	if not was_current or _configuration_dirty or not _attached() or not _flight.is_empty() or _spec.is_empty() or _cutoff != terrain.preview_through_layer or _make_spec() != _spec or not is_finite(step) or step <= 0.0:
-		request_refresh(); return
+		request_refresh(); return false
 	var selected := terrain.preview_through_layer
-	var margin := radius + maxf(step * 2.0, native_spacing * 2.0)
-	var area := Rect2(point - Vector2.ONE * margin, Vector2.ONE * margin * 2.0)
-	var affected := _class_of_channel(channel)
-	# Anything else the dab changed (a brush that wrote a second class) is caught by the
+	var affected: Array[String] = []
+	for channel in channels:
+		var cls := _class_of_channel(StringName(channel))
+		if not cls.is_empty() and not affected.has(cls): affected.append(cls)
+	# Anything else the change wrote (a brush that wrote a second class) is caught by the
 	# queued refresh: its signature no longer matches the cache.
 	var started := Time.get_ticks_usec()
-	var same_ownership: bool = affected.is_empty() or affected in [CLASS_HEIGHT, CLASS_HOLES] or _owned_key(affected, selected) == _owned_keys.get(affected)
-	var patched: bool = affected.is_empty() or (same_ownership and patchable.get(affected, false) and _present(affected, _spec) and _patch_class(affected, area, selected))
-	if not patched:
-		request_refresh(); return
-	# The dab changed the layers: the next task captures the stack again.
+	for cls in affected:
+		var same_ownership: bool = cls in [CLASS_HEIGHT, CLASS_HOLES] or _owned_key(cls, selected) == _owned_keys.get(cls)
+		if not (same_ownership and patchable.get(cls, false) and _present(cls, _spec) and _patch_class(cls, areas, selected)):
+			# Classes already patched keep their new signature; the refresh recomposes the rest.
+			request_refresh(); return false
+		_signatures[cls] = _class_state(cls, selected)
+		if cls == CLASS_MATERIALS: _material_regions += 1
+	# The change wrote the layers: the next task captures the stack again.
 	_capture = {}
 	_ctx = {}
-	if not affected.is_empty():
-		_signatures[affected] = _class_state(affected, selected)
-		if affected == CLASS_MATERIALS: _material_regions += 1
 	for cls in CLASSES:
-		if cls != affected and _present(cls, _spec) and patchable.get(cls, false) and _signatures.get(cls) != _class_state(cls, selected):
+		if not affected.has(cls) and _present(cls, _spec) and patchable.get(cls, false) and _signatures.get(cls) != _class_state(cls, selected):
 			_signatures.erase(cls)
 			request_refresh()
 	_region_count += 1
 	_last_patch_ms = (Time.get_ticks_usec() - started) / 1000.0
-	# Everything below is channel-specific; the channel preview patches its rectangle.
+	# Everything else is channel-specific; the callers patch the channel preview.
 	_aux_dirty = false
 	_cutoff = selected
-	if is_instance_valid(renderer):
-		if terrain.editor_show_channel and channel == terrain.override_channel and not _refresh_channel_region(point, margin): _refresh_channel()
-		if terrain.show_overrides: renderer.set_ownership_overlay(_cutoff, terrain.override_channel)
+	return true
 
 var _last_patch_ms := 0.0
+var _area_refreshes := 0
+var _last_area_count := 0
 
-## Recomposes what a dab over [param area] changed for the maps of [param cls]: in every cached
-## near region it touches the texel rectangles on the regions' own lattices (the renderer is
-## patched with update_region_window), in every far region it touches the far-level maps
-## (rebound), and the coarse texels under it (uploaded throttled). Regions in no tier and
-## without a cache entry have nothing to update.
-func _patch_class(cls: String, area: Rect2, selected: StrataLayer) -> bool:
+## Recomposes what a change over [param areas] did to the maps of [param cls]: in every cached
+## near region they touch the union of their texel rectangles on the region's own lattice (the
+## renderer is patched with update_region_window), in every far region they touch the far-level
+## maps (rebound), and the coarse texels under each area (uploaded throttled). Regions in no
+## tier and without a cache entry have nothing to update.
+func _patch_class(cls: String, areas: Array, selected: StrataLayer) -> bool:
 	var first_map: String = (_class_maps(cls) as Array)[0]
 	var description: Dictionary = _spec.maps[first_map]
 	var exact := _exact_windows()
 	var size := StrataRegions.map_size(_spec.cells, description)
 	var far_level_used := _far_level_of(_spec)
+	# Regions in the order the areas first touch them, with the union of their texel rectangles.
+	var touched: Array[Vector2i] = []
+	var unions: Dictionary = {}
+	for area: Rect2 in areas:
+		for xy in StrataRegions.regions_touching(_spec, area, description):
+			if not unions.has(xy):
+				touched.append(xy)
+				unions[xy] = Rect2i()
+			var texels := StrataRegions.texel_rect(_spec, xy, description, area)
+			if texels.has_area(): unions[xy] = texels if not (unions[xy] as Rect2i).has_area() else (unions[xy] as Rect2i).merge(texels)
 	# The windows are composed together on the worker pool (a 200 m dab covers about twenty
 	# regions, 4 ms each at 0.5 m), then written here in region order.
 	var jobs: Array[Dictionary] = []
-	for xy in StrataRegions.regions_touching(_spec, area, description):
+	for xy in touched:
 		if not _wanted.has(xy) and not _regions.has(xy) and not _far.has(xy):
 			if _tiered: continue
 			return false
-		# Stale entries are left to the pump, which composes them from a capture with the dab.
+		# Stale entries are left to the pump, which composes them from a capture with the change.
 		if _far.has(xy) and far_level_used > 0 and _current(_gens_far.get(xy, {}), cls): jobs.append({"xy": xy, "level": far_level_used, "rect": Rect2i(), "far": true})
 		if not _regions.has(xy):
 			if _tiered: continue
 			return false
 		if not _current(_gens_near.get(xy, {}), cls): continue
-		var rect := StrataRegions.texel_rect(_spec, xy, description, area)
+		var rect: Rect2i = unions[xy]
 		if not rect.has_area(): continue
 		var window := StrataRegions.map_window(_spec, xy, description)
 		if not exact:
@@ -1276,7 +1325,9 @@ func _patch_class(cls: String, area: Rect2, selected: StrataLayer) -> bool:
 		for name in job.images:
 			if not _store(job.xy, name, job.images[name], job.origin): return false
 		_touch(job.xy)
-	if _tiered and not _patch_coarse(cls, area): return false
+	if _tiered:
+		for area: Rect2 in areas:
+			if not _patch_coarse(cls, area): return false
 	return true
 
 ## Composes every job's window ({xy, level, rect}) of a class from one capture of the stack,
@@ -1372,23 +1423,24 @@ func _refresh_channel() -> void:
 	_channel_image_name = terrain.override_channel
 	if field.get("ok", false): renderer.set_channel_preview(field.image, terrain.base_bounds, true)
 
-## Texel rectangle of an endpoint-aligned lattice over the terrain bounds that a dab of
-## [param margin] around [param point] can change.
-func _lattice_window(size: Vector2i, point: Vector2, margin: float) -> Rect2i:
+## Texel rectangle of an endpoint-aligned lattice over the terrain bounds that a change inside
+## [param area] can change.
+func _lattice_window(size: Vector2i, area: Rect2) -> Rect2i:
 	var bounds := terrain.base_bounds
 	var step := bounds.size / Vector2(size - Vector2i.ONE)
-	var begin := Vector2i(((point - Vector2.ONE * margin - bounds.position) / step).floor()).max(Vector2i.ZERO)
-	var end := Vector2i(((point + Vector2.ONE * margin - bounds.position) / step).ceil()).min(size - Vector2i.ONE)
+	var begin := Vector2i(((area.position - bounds.position) / step).floor()).max(Vector2i.ZERO)
+	var end := Vector2i(((area.end - bounds.position) / step).ceil()).min(size - Vector2i.ONE)
 	return Rect2i(begin, end - begin + Vector2i.ONE)
 
-## Recomposes the dab's rectangle of the scalar channel preview. False when there is no
-## matching full preview to patch.
-func _refresh_channel_region(point: Vector2, margin: float) -> bool:
+## Recomposes the rectangle of the scalar channel preview a change inside [param area] can
+## change. False when there is no matching full preview to patch.
+func _refresh_channel_area(area: Rect2) -> bool:
 	if _channel_image == null or _channel_image_name != terrain.override_channel or not StrataMaterialControls._native(&"compose_dense_window"): return false
 	var size := _channel_image.get_size()
 	if size != Vector2i(ceili(terrain.base_bounds.size.x / 4.0) + 1, ceili(terrain.base_bounds.size.y / 4.0) + 1): return false
-	var window := _lattice_window(size, point, margin)
-	if not window.has_area(): return false
+	var window := _lattice_window(size, area)
+	# An area entirely outside the bounds changes nothing the preview shows.
+	if window.size.x <= 0 or window.size.y <= 0: return true
 	var step := terrain.base_bounds.size / Vector2(size - Vector2i.ONE)
 	var origin := Vector3(terrain.base_bounds.position.x, 0.0, terrain.base_bounds.position.y)
 	var field: Dictionary = ClassDB.class_call_static(&"StrataLayerData", &"compose_dense", StrataProcedural._capture_layers(terrain, terrain.override_channel, terrain.preview_through_layer), terrain.override_channel, origin, Vector3(step.x, 0, 0), Vector3(0, 0, step.y), window.size, terrain.base_bounds, false, 0.0, window.position)
@@ -1400,7 +1452,7 @@ func _refresh_channel_region(point: Vector2, margin: float) -> bool:
 
 
 func get_stats() -> Dictionary:
-	return {"full_compiles": _compile_count, "region_compiles": _region_count, "material_compositions": _material_compositions, "material_regions": _material_regions, "region_compositions": _region_compositions, "regions": _regions.size(), "last_patch_ms": _last_patch_ms, "status": status,
+	return {"full_compiles": _compile_count, "region_compiles": _region_count, "area_refreshes": _area_refreshes, "last_area_count": _last_area_count, "material_compositions": _material_compositions, "material_regions": _material_regions, "region_compositions": _region_compositions, "regions": _regions.size(), "last_patch_ms": _last_patch_ms, "status": status,
 		"tiered": _tiered, "near_bound": _count_bound(0) if _tiered else (_regions.size() if _renderer_bound else 0), "far_bound": _count_bound(1) if _tiered else 0, "far_cached": _far.size(),
 		"near_composed": _near_composed, "far_composed": _far_composed, "coarse_composed": _coarse_composed, "coarse_uploads": _coarse_uploads, "far_patches": _far_patches, "pending_tasks": _flight.size(), "coarse_level": _coarse_level}
 

@@ -153,6 +153,35 @@ wrangle routes all of them.
   `hegostrata_role` set to `empty`, `hegostrata_empty` set to 1, the layer path, and no value
   volumes.
 
+### Shared contribution layers
+
+Several HEGo nodes can publish into one
+[contribution layer](reference.md#contribution-layers), each node owning only its own part:
+one node per river, say, all carving into one `Rivers` layer. Recooking or moving one
+river then replaces only that river's contribution and restores the terrain it no longer
+covers; the other rivers are not recooked or republished.
+
+1. On the target `StrataLayer` (procedural), set `contribution_spacing` and
+   `contribution_origin`, and give every channel the HDAs publish a rule in
+   `contribution_rules`, for example
+   `{"height": {"merge": "min", "composition": "add"}, "river_mask": {"merge": "max", "composition": "replace"}}`.
+2. Each HDA outputs its channels as usual, with `hegostrata_composition` matching the
+   rule, on the layer's lattice: the volume's spacing equals `contribution_spacing` and its
+   origin lies a whole number of steps from `contribution_origin`. An input row with
+   `terrain_bounds` aligned to the lattice and `terrain_spacing` equal to it sends the HDA
+   a matching grid. Give a volume an ownership companion to own only the river's footprint;
+   unowned samples are not part of the contribution.
+3. Optionally write the integer primitive attribute `hegostrata_contribution_priority` for
+   the `priority` rule.
+
+Every node contributes under a persistent identity kept in its metadata
+(`hegostrata_contributor_id`, saved with the scene), so renaming or moving the node still
+replaces its own contribution. A duplicated node gets a new identity the first time it
+cooks. An explicit-empty result removes the node's contribution; deleting a node does
+**not** remove its contribution on its own; call
+`StrataContributions.remove(layer, key)` (the key is the node's metadata value) to retire it.
+A cook targets either contribution layers or ordinary procedural layers, never both.
+
 ## Set it up in Godot
 
 1. **Add the target layer.** Add a `StrataLayer` to the terrain at the position in the stack

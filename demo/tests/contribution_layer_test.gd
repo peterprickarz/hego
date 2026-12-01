@@ -1,0 +1,370 @@
+extends SceneTree
+## Shared contribution layers (StrataContributions): independent producers publishing bounded
+## contributions into one procedural layer. Headless, no HEGo/Houdini. Artificial fixtures only:
+## a flat manual base and rectangular contributions on a 1 m lattice; covers non-overlapping,
+## overlapping (min/max/sum/priority), moved, removed and empty contributions, untouched output
+## bytes, failure rollback, stale and feedback guards, incremental persistence and reload, and the
+## editor preview's local area notification against a fresh composition.
+
+const STORAGE := "user://strata_contribution_test"
+var checks := 0
+var failures := 0
+
+func _initialize() -> void: _run.call_deferred()
+
+func check(condition: bool, message: String) -> void:
+	checks += 1
+	if not condition:
+		failures += 1
+		push_error("CONTRIBUTION: " + message)
+
+## A field covering index rectangle [param rect] of the 1 m lattice, filled with [param value];
+## [param ownership] (optional) selects owned samples.
+func field(name: String, rect: Rect2i, value: float, composition: String, ownership: Image = null) -> Dictionary:
+	var image := Image.create(rect.size.x, rect.size.y, false, Image.FORMAT_RF)
+	image.fill(Color(value, 0, 0, 1))
+	var result := {"name": name, "image": image, "sample_origin": Vector3(rect.position.x, 0.0, rect.position.y), "sample_step_x": Vector3.RIGHT, "sample_step_y": Vector3.BACK, "composition": composition}
+	if ownership != null: result.ownership = ownership
+	return result
+
+func river(rect: Rect2i, depth: float, mask: float = -1.0) -> Array:
+	var fields := [field("height", rect, depth, "add")]
+	if mask >= 0.0: fields.append(field("mask", rect, mask, "replace"))
+	return fields
+
+func contribute(host: Node, layer: StrataLayer, fields: Array, inputs: Array = [], context: Dictionary = {}, key: String = "") -> Dictionary:
+	var ticket := StrataContributions.begin(host, key if not key.is_empty() else String(host.name), [layer], inputs, context)
+	if not ticket.ok: return ticket
+	return StrataContributions.commit(ticket, [{"layer_id": layer.layer_id, "fields": fields, "explicit_empty": fields.is_empty()}])
+
+func make_terrain(parent: Node, size: float, storage: String = "") -> Dictionary:
+	var terrain := StrataTerrain3D.new()
+	terrain.base_bounds = Rect2(0, 0, size, size)
+	terrain.set_preview_enabled(false)
+	terrain.storage_directory = storage
+	var base := StrataLayer.new(); base.name = "Base"; terrain.add_child(base)
+	base.data.sample_spacing = 4.0
+	var count := int(size / 4.0) + 1
+	var flat := Image.create(count, count, false, Image.FORMAT_RF); flat.fill(Color(10, 0, 0, 1))
+	base.data.patch_dense(&"height", Vector2i.ZERO, flat)
+	var rivers := StrataLayer.new(); rivers.name = "Rivers"; rivers.procedural = true
+	rivers.contribution_spacing = 1.0
+	rivers.contribution_rules = {"height": {"merge": "min", "composition": "add"}, "mask": {"merge": "max", "composition": "replace"}, "flow": {"merge": "sum", "composition": "replace"}, "tag": {"merge": "priority", "composition": "replace"}}
+	terrain.add_child(rivers)
+	parent.add_child(terrain)
+	return {"terrain": terrain, "base": base, "rivers": rivers}
+
+func height(terrain: StrataTerrain3D, x: float, z: float) -> float:
+	return terrain.sample_height(Vector2(x, z))
+
+func merged(layer: StrataLayer, channel: String, rect: Rect2i) -> PackedByteArray:
+	var field: StrataFieldData = layer.procedural_fields.get(channel)
+	if field == null: return PackedByteArray()
+	var dense: Dictionary = field.data.read_dense(StringName(channel), rect.position, rect.size)
+	return (dense.image as Image).get_data() + (dense.ownership as Image).get_data()
+
+func _run() -> void:
+	var scene := Node3D.new(); root.add_child(scene); current_scene = scene
+	native_merge()
+	await composition(scene)
+	await persistence(scene)
+	await preview(scene)
+	current_scene = null
+	scene.free()
+	print("CONTRIBUTION checks=%d failures=%d" % [checks, failures])
+	print("CONTRIBUTION_LAYER_TEST: %s" % ("PASS" if failures == 0 else "FAIL"))
+	quit(1 if failures else 0)
+
+# ─────────────────────────────────────────────
+# Native merge
+# ─────────────────────────────────────────────
+
+func native_merge() -> void:
+	var a := StrataLayerData.new(); var b := StrataLayerData.new(); var out := StrataLayerData.new()
+	a.set_sample(&"h", Vector2i(1, 1), 3.0); a.set_sample(&"h", Vector2i(2, 1), 5.0)
+	b.set_sample(&"h", Vector2i(2, 1), 4.0); b.set_sample(&"h", Vector2i(300, 1), 7.0)
+	out.set_sample(&"h", Vector2i(600, 600), 1.0)
+	var tiles := [Vector2i(0, 0), Vector2i(1, 0)]
+	var result: Dictionary = out.merge_tiles(&"h", [a, b], PackedFloat64Array([0.0, 0.5]), StrataLayerData.MERGE_MIN, tiles)
+	check(result.ok and (result.changed as Array).size() == 2, "merge_tiles reports the two changed tiles")
+	check(out.get_sample(&"h", Vector2i(2, 1)) == 4.5 and out.get_sample(&"h", Vector2i(1, 1)) == 3.0 and out.get_sample(&"h", Vector2i(300, 1)) == 7.5, "min merge with per-source offsets")
+	check(out.has_sample(&"h", Vector2i(600, 600)), "tiles outside the list are untouched")
+	var revision := out.get_revision()
+	var again: Dictionary = out.merge_tiles(&"h", [a, b], PackedFloat64Array([0.0, 0.5]), StrataLayerData.MERGE_MIN, tiles)
+	check(again.ok and (again.changed as Array).is_empty() and out.get_revision() == revision, "an unchanged merge changes no tile and emits nothing")
+	check(out.merge_tiles(&"h", [b, a], PackedFloat64Array(), StrataLayerData.MERGE_PRIORITY, tiles).ok and out.get_sample(&"h", Vector2i(2, 1)) == 5.0, "priority: the last owner wins")
+	check(out.merge_tiles(&"h", [a, b], PackedFloat64Array(), StrataLayerData.MERGE_SUM, tiles).ok and out.get_sample(&"h", Vector2i(2, 1)) == 9.0, "sum of owners")
+	check(out.merge_tiles(&"h", [a, b], PackedFloat64Array(), StrataLayerData.MERGE_MAX, tiles).ok and out.get_sample(&"h", Vector2i(2, 1)) == 5.0, "max of owners")
+	var cleared: Dictionary = out.merge_tiles(&"h", [b], PackedFloat64Array(), StrataLayerData.MERGE_MAX, [Vector2i(0, 0)])
+	check(cleared.ok and not out.has_sample(&"h", Vector2i(1, 1)) and out.get_sample(&"h", Vector2i(2, 1)) == 4.0, "a sample no source owns any more is erased, not offset")
+	var huge := StrataLayerData.new(); huge.set_sample(&"h", Vector2i(2, 1), 3.0e38)
+	var before := out.snapshot()
+	var overflow: Dictionary = out.merge_tiles(&"h", [huge, huge], PackedFloat64Array(), StrataLayerData.MERGE_SUM, tiles)
+	check(not overflow.ok and out.snapshot() == before, "a merge producing a non-finite value fails without mutation")
+	check(not out.merge_tiles(&"h", [a, out], PackedFloat64Array(), 0, tiles).ok and not out.merge_tiles(&"h", [a], PackedFloat64Array([1.0, 2.0]), 0, tiles).ok and not out.merge_tiles(&"h", [a], PackedFloat64Array(), 9, tiles).ok, "invalid sources, offsets and rules are refused")
+	check(out.get_owned_tiles(&"h").size() == 3 and a.get_owned_tiles(&"missing").is_empty(), "get_owned_tiles lists tiles holding samples")
+
+# ─────────────────────────────────────────────
+# Composition, transactions and guards
+# ─────────────────────────────────────────────
+
+func composition(scene: Node3D) -> void:
+	var built := make_terrain(scene, 768.0)
+	var terrain: StrataTerrain3D = built.terrain
+	var rivers: StrataLayer = built.rivers
+	var base: StrataLayer = built.base
+	var a := Node3D.new(); a.name = "RiverA"; scene.add_child(a)
+	var b := Node3D.new(); b.name = "RiverB"; scene.add_child(b)
+	var c := Node3D.new(); c.name = "RiverC"; scene.add_child(c)
+	await process_frame
+	check(rivers.is_contribution_layer() and not rivers.procedural_stale, "an empty contribution layer is a current empty result")
+
+	# Non-overlapping contributions.
+	var first := contribute(a, rivers, river(Rect2i(10, 10, 50, 50), -2.0, 0.3))
+	check(first.ok, "first contribution commits: %s" % first.get("message", ""))
+	check(first.ok and (first.changed[rivers.layer_id].height as Array) == [Vector2i(0, 0)], "only the contribution's tile changed")
+	var second := contribute(b, rivers, river(Rect2i(500, 500, 60, 60), -3.0))
+	check(second.ok, "second, independent contribution commits")
+	check(is_equal_approx(height(terrain, 30.5, 30.5), 8.0) and is_equal_approx(height(terrain, 530.5, 530.5), 7.0) and is_equal_approx(height(terrain, 300.5, 300.5), 10.0), "both contributions apply, the rest keeps the base")
+	check(rivers.composition_modes.get("height") == StrataLayer.Composition.ADD and rivers.composition_modes.get("mask") == StrataLayer.Composition.REPLACE, "channel compositions come from the rules")
+	var b_rect := Rect2i(490, 490, 80, 80)
+	var b_bytes := merged(rivers, "height", b_rect)
+
+	# Overlap: min height, max mask.
+	var third := contribute(c, rivers, river(Rect2i(40, 40, 50, 50), -5.0, 0.8))
+	check(third.ok, "overlapping contribution commits")
+	check(is_equal_approx(height(terrain, 50.5, 50.5), 5.0) and is_equal_approx(height(terrain, 20.5, 20.5), 8.0) and is_equal_approx(height(terrain, 80.5, 80.5), 5.0), "overlapping beds keep the deepest (min)")
+	check(is_equal_approx(rivers.sample_channel(&"mask", Vector2(50.5, 50.5)).value, 0.8) and is_equal_approx(rivers.sample_channel(&"mask", Vector2(20.5, 20.5)).value, 0.3), "overlapping masks keep the strongest (max)")
+	check(merged(rivers, "height", b_rect) == b_bytes, "an unrelated contribution leaves the other tiles' bytes untouched")
+
+	# Move A: its old samples are restored where no other contributor owns them.
+	var revision_before_move: int = rivers.contributions["RiverA"].revision
+	var moved := contribute(a, rivers, river(Rect2i(120, 120, 30, 30), -2.0, 0.3))
+	check(moved.ok and rivers.contributions["RiverA"].revision == revision_before_move + 1, "moving a contribution replaces it")
+	check(is_equal_approx(height(terrain, 20.5, 20.5), 10.0) and is_equal_approx(height(terrain, 50.5, 50.5), 5.0) and is_equal_approx(height(terrain, 130.5, 130.5), 8.0), "the old area is restored to the terrain below, the overlap keeps C")
+	check(float(rivers.sample_channel(&"mask", Vector2(20.5, 20.5)).coverage) == 0.0, "no contribution owns the vacated mask samples")
+	check(merged(rivers, "height", b_rect) == b_bytes, "moving A leaves B's bytes untouched")
+
+	# Remove C; then remove B through an empty result and through zero ownership.
+	var removed := StrataContributions.remove(rivers, "RiverC")
+	check(removed.ok and not rivers.contributions.has("RiverC") and is_equal_approx(height(terrain, 80.5, 80.5), 10.0) and is_equal_approx(height(terrain, 50.5, 50.5), 10.0), "removing a contribution restores what it covered")
+	var empty := contribute(b, rivers, [])
+	check(empty.ok and not rivers.contributions.has("RiverB") and is_equal_approx(height(terrain, 530.5, 530.5), 10.0), "an explicit-empty cook removes its contribution")
+	var restored := contribute(b, rivers, river(Rect2i(500, 500, 60, 60), -3.0))
+	var zero := Image.create(60, 60, false, Image.FORMAT_RF)
+	var unowned := contribute(b, rivers, [field("height", Rect2i(500, 500, 60, 60), -3.0, "add", zero)])
+	check(restored.ok and unowned.ok and not rivers.contributions.has("RiverB"), "a result owning no sample is an empty contribution")
+	check(not rivers.procedural_fields.has("height") or rivers.procedural_fields["height"].data.get_owned_tiles(&"height") == [Vector2i(0, 0)], "the merged height keeps only A's tile")
+
+	# Priority and sum rules.
+	var low := contribute(a, rivers, [field("tag", Rect2i(0, 0, 4, 4), 1.0, "replace"), field("flow", Rect2i(0, 0, 4, 4), 2.0, "replace")], [], {"priority": 5}, "TagLow")
+	var high := contribute(b, rivers, [field("tag", Rect2i(2, 2, 4, 4), 2.0, "replace"), field("flow", Rect2i(2, 2, 4, 4), 3.0, "replace")], [], {"priority": 1}, "TagHigh")
+	check(low.ok and high.ok and rivers.procedural_fields.tag.data.get_sample(&"tag", Vector2i(3, 3)) == 1.0, "priority: the higher priority contribution wins the overlap")
+	check(rivers.procedural_fields.flow.data.get_sample(&"flow", Vector2i(3, 3)) == 5.0 and rivers.procedural_fields.flow.data.get_sample(&"flow", Vector2i(0, 0)) == 2.0, "sum: overlapping contributions accumulate")
+
+	# Validation failures keep the previous good result.
+	var good_revision := rivers.procedural_revision
+	var good_bytes := merged(rivers, "height", Rect2i(0, 0, 256, 256))
+	var off_lattice := field("height", Rect2i(10, 10, 4, 4), -9.0, "add"); off_lattice.sample_origin = Vector3(10.5, 0, 10)
+	check(not contribute(a, rivers, [off_lattice]).ok, "a field off the contribution lattice is refused")
+	check(not contribute(a, rivers, [field("height", Rect2i(10, 10, 4, 4), -9.0, "replace")]).ok, "a composition that differs from the rule is refused")
+	check(not contribute(a, rivers, [field("unruled", Rect2i(10, 10, 4, 4), 1.0, "replace")]).ok, "a channel without a rule is refused")
+	var fractional := Image.create(4, 4, false, Image.FORMAT_RF); fractional.fill(Color(0.5, 0, 0, 1))
+	check(not contribute(a, rivers, [field("height", Rect2i(10, 10, 4, 4), -9.0, "add", fractional)]).ok, "fractional ownership is refused")
+	# A multi-channel commit whose second merge overflows: the first channel is rolled back.
+	var overflow := contribute(c, rivers, [field("height", Rect2i(0, 0, 8, 8), -7.0, "add"), field("flow", Rect2i(0, 0, 8, 8), 3.4e38, "replace")], [], {}, "Overflow1")
+	var overflow2 := contribute(c, rivers, [field("height", Rect2i(0, 0, 8, 8), -8.0, "add"), field("flow", Rect2i(0, 0, 8, 8), 3.4e38, "replace")], [], {}, "Overflow2")
+	check(overflow.ok and not overflow2.ok, "a merge overflow rejects the commit")
+	check(not rivers.contributions.has("Overflow2") and is_equal_approx(rivers.procedural_fields.height.data.get_sample(&"height", Vector2i(3, 3)), -7.0), "the rejected commit's height merge was rolled back")
+	StrataContributions.remove(rivers, "Overflow1")
+	check(merged(rivers, "height", Rect2i(0, 0, 256, 256)) == good_bytes, "rejections and a removal leave the previous good bytes")
+	check(rivers.procedural_revision > good_revision, "the successful commit and removal advanced the revision")
+
+	# Stale cooks: a newer cook of the same contributor wins; other contributors do not stale it.
+	var old_ticket := StrataContributions.begin(a, "RiverA", [rivers], [])
+	var new_ticket := StrataContributions.begin(a, "RiverA", [rivers], [])
+	var independent := contribute(c, rivers, river(Rect2i(300, 300, 10, 10), -1.0), [], {}, "RiverC")
+	var newer := StrataContributions.commit(new_ticket, [{"layer_id": rivers.layer_id, "fields": river(Rect2i(120, 120, 30, 30), -4.0)}])
+	check(independent.ok and newer.ok, "another contributor's commit does not stale an independent cook")
+	var late := StrataContributions.commit(old_ticket, [{"layer_id": rivers.layer_id, "fields": river(Rect2i(120, 120, 30, 30), -1.0)}])
+	check(not late.ok and is_equal_approx(height(terrain, 130.5, 130.5), 6.0), "a late older cook cannot overwrite the newer contribution")
+	var removal_race := StrataContributions.begin(c, "RiverC", [rivers], [])
+	StrataContributions.remove(rivers, "RiverC")
+	check(not StrataContributions.commit(removal_race, [{"layer_id": rivers.layer_id, "fields": river(Rect2i(300, 300, 10, 10), -1.0)}]).ok and not rivers.contributions.has("RiverC"), "a cook in flight when its contribution was removed is stale")
+
+	# Inputs: stale snapshots and feedback.
+	var snapshot := StrataProcedural.create_snapshot(base, "raw", {"channels": ["height"]})
+	check(snapshot.ok, "raw base snapshot")
+	var input_ticket := StrataContributions.begin(a, "RiverA", [rivers], [snapshot])
+	base.data.set_sample(&"height", Vector2i(1, 1), 11.0)
+	var stale := StrataContributions.commit(input_ticket, [{"layer_id": rivers.layer_id, "fields": river(Rect2i(120, 120, 30, 30), -1.0)}])
+	check(not stale.ok and is_equal_approx(height(terrain, 130.5, 130.5), 6.0), "a cook whose input changed is rejected and the previous contribution stays")
+	check(rivers.contributions["RiverA"].stale and rivers.procedural_stale and rivers.procedural_status.contains("rejected"), "the rejection is reported on the contribution and layer")
+	var feedback := StrataProcedural.create_snapshot(rivers, "cumulative", {"channels": ["height"], "spacing": 8.0})
+	check(feedback.ok and not StrataContributions.begin(a, "RiverA", [rivers], [feedback]).ok, "a contribution reading its own target layer is refused")
+	var fresh_snapshot := StrataProcedural.create_snapshot(base, "raw", {"channels": ["height"]})
+	var tracked := contribute(a, rivers, river(Rect2i(120, 120, 30, 30), -4.0), [fresh_snapshot])
+	check(tracked.ok and not rivers.contributions["RiverA"].stale, "a current cook clears the contribution's staleness")
+	base.data.set_sample(&"height", Vector2i(2, 2), 11.0)
+	terrain.check_procedural_sources()
+	check(rivers.contributions["RiverA"].stale and rivers.procedural_stale, "an input change marks that contribution, and the layer, stale")
+
+	# Ownership guards.
+	var duplicate := Node3D.new(); duplicate.name = "RiverACopy"; scene.add_child(duplicate)
+	check(not StrataContributions.begin(duplicate, "RiverA", [rivers], []).ok, "a second live host cannot take over another host's contribution key")
+	var other := StrataLayer.new(); other.name = "Complete"; other.procedural = true; terrain.add_child(other)
+	check(not StrataContributions.begin(a, "RiverA", [other], []).ok, "an ordinary procedural layer takes no contributions")
+	check(not StrataProcedural.begin_transaction(a, "complete", [{"layer": rivers}], []).ok, "a complete-field transaction to a contribution layer is refused")
+	rivers.contribution_spacing = 2.0
+	check(rivers.contribution_spacing == 1.0, "the lattice cannot change while the layer holds contributions")
+	duplicate.free(); other.free()
+	terrain.free(); a.free(); b.free(); c.free()
+
+# ─────────────────────────────────────────────
+# Persistence
+# ─────────────────────────────────────────────
+
+func _wipe(path: String) -> void:
+	var absolute := ProjectSettings.globalize_path(path)
+	if not DirAccess.dir_exists_absolute(absolute): return
+	for directory in DirAccess.get_directories_at(absolute): _wipe(path.path_join(directory))
+	for file in DirAccess.get_files_at(absolute): DirAccess.remove_absolute(absolute.path_join(file))
+	DirAccess.remove_absolute(absolute)
+
+func _bytes(path: String) -> PackedByteArray:
+	return FileAccess.get_file_as_bytes(path)
+
+func persistence(scene: Node3D) -> void:
+	_wipe(STORAGE)
+	var built := make_terrain(scene, 512.0, STORAGE)
+	var terrain: StrataTerrain3D = built.terrain
+	var rivers: StrataLayer = built.rivers
+	var a := Node3D.new(); a.name = "SavedA"; scene.add_child(a)
+	var b := Node3D.new(); b.name = "SavedB"; scene.add_child(b)
+	await process_frame
+	check(contribute(a, rivers, river(Rect2i(10, 10, 40, 40), -2.0, 0.5)).ok and contribute(b, rivers, river(Rect2i(300, 300, 40, 40), -3.0)).ok, "two saved contributions")
+	var folder := StrataStorage.contributions_directory(terrain, rivers)
+	var a_path := folder.path_join(StrataStorage.contribution_file_name("SavedA"))
+	var b_path := folder.path_join(StrataStorage.contribution_file_name("SavedB"))
+	var manifest_path := StrataStorage.contribution_manifest_path(terrain, rivers)
+	check(FileAccess.file_exists(a_path) and FileAccess.file_exists(b_path) and FileAccess.file_exists(manifest_path), "each contributor has a file and the set a manifest")
+	check(not FileAccess.file_exists(StrataStorage.field_path(terrain, rivers, "height")), "the merged channel is never serialized")
+	var a_bytes := _bytes(a_path)
+	check(contribute(b, rivers, river(Rect2i(310, 300, 40, 40), -3.0)).ok, "B recooks")
+	check(_bytes(a_path) == a_bytes and rivers.contributions["SavedA"].saved_revision == 1 and rivers.contributions["SavedB"].saved_revision == 2, "only the changed contributor's file is rewritten")
+	var manifest: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
+	check(int(manifest.contributions.SavedB.revision) == 2 and int(manifest.contributions.SavedA.revision) == 1 and int(manifest.format_version) == StrataStorage.CONTRIBUTION_FORMAT, "the manifest records each contributor's revision")
+
+	# A failed contributor write keeps the previous file and manifest.
+	var blocker := ProjectSettings.globalize_path(b_path.get_basename() + StrataStorage.TEMPORARY_SUFFIX)
+	DirAccess.make_dir_absolute(blocker)
+	var b_file := _bytes(b_path)
+	var manifest_text := FileAccess.get_file_as_string(manifest_path)
+	var blocked := contribute(b, rivers, river(Rect2i(320, 300, 40, 40), -3.0))
+	check(blocked.ok and String(blocked.message).contains("not saved") and rivers.procedural_status.contains("NOT SAVED"), "a failed save is reported, the publication stands")
+	check(_bytes(b_path) == b_file and FileAccess.get_file_as_string(manifest_path) == manifest_text, "the previous file and manifest are kept")
+	DirAccess.remove_absolute(blocker)
+	check(StrataStorage.save_layers(terrain).ok and int((JSON.parse_string(FileAccess.get_file_as_string(manifest_path)) as Dictionary).contributions.SavedB.revision) == 3, "saving the layers writes the contributor that was not saved")
+
+	var reference_height := merged(rivers, "height", Rect2i(0, 0, 512, 512))
+	var reference_mask := merged(rivers, "mask", Rect2i(0, 0, 512, 512))
+	# Removal deletes the file after the manifest stops naming it.
+	check(contribute(a, rivers, []).ok and not FileAccess.file_exists(a_path) and not (JSON.parse_string(FileAccess.get_file_as_string(manifest_path)) as Dictionary).contributions.has("SavedA"), "a removed contributor's file and manifest entry are gone")
+	check(contribute(a, rivers, river(Rect2i(10, 10, 40, 40), -2.0, 0.5)).ok, "A contributes again")
+	terrain.free()
+
+	# Reload: a fresh terrain on the same storage rebuilds the identical merged result.
+	var again := make_terrain(scene, 512.0, STORAGE)
+	var reloaded: StrataLayer = again.rivers
+	await process_frame
+	check(reloaded.contributions.size() == 2 and reloaded.procedural_stale and reloaded.contributions.SavedA.stale, "reloaded contributions are stale until recooked")
+	check(merged(reloaded, "height", Rect2i(0, 0, 512, 512)) == reference_height and merged(reloaded, "mask", Rect2i(0, 0, 512, 512)) == reference_mask, "the rebuilt merged result equals the saved session's bytes")
+	check(is_equal_approx(height(again.terrain, 20.5, 20.5), 8.0), "the reloaded terrain composes the contributions")
+	var props := {}
+	for property in reloaded.get_property_list(): props[property.name] = property.usage
+	check(not (int(props.procedural_fields) & PROPERTY_USAGE_STORAGE) and not (int(props.contributions) & PROPERTY_USAGE_STORAGE), "with storage, neither the merged result nor the contributions are saved in the scene")
+	check(contribute(a, reloaded, river(Rect2i(10, 10, 40, 40), -2.0, 0.5)).ok and contribute(b, reloaded, river(Rect2i(320, 300, 40, 40), -3.0)).ok and not reloaded.procedural_stale, "recooking every contributor makes the layer current")
+	again.terrain.free()
+
+	# Damaged storage: a missing contributor file loads nothing rather than a partial merge.
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(b_path))
+	var damaged := make_terrain(scene, 512.0, STORAGE)
+	await process_frame
+	check((damaged.rivers as StrataLayer).contributions.is_empty() and (damaged.rivers as StrataLayer).procedural_status.contains("missing"), "a missing contributor file fails the whole set loudly")
+	damaged.terrain.free()
+	_wipe(STORAGE)
+
+	# Without storage the contributions are saved in the scene and the merge is rebuilt on load.
+	var embedded := make_terrain(scene, 512.0)
+	var inline_layer: StrataLayer = embedded.rivers
+	await process_frame
+	check(contribute(a, inline_layer, river(Rect2i(10, 10, 40, 40), -2.0, 0.5)).ok and contribute(b, inline_layer, river(Rect2i(30, 30, 40, 40), -4.0)).ok, "contributions without storage")
+	var inline_height := merged(inline_layer, "height", Rect2i(0, 0, 512, 512))
+	for child in (embedded.terrain as Node).get_children(): child.owner = embedded.terrain
+	var packed := PackedScene.new()
+	check(packed.pack(embedded.terrain) == OK, "the terrain packs")
+	var scene_path := "user://strata_contribution_scene.tscn"
+	check(ResourceSaver.save(packed, scene_path) == OK, "the scene saves")
+	var text := FileAccess.get_file_as_string(scene_path)
+	check(text.contains("strata_contribution.gd") and text.contains("contributions = {") and not text.contains("procedural_fields"), "the scene holds the contributions, not the merged result")
+	embedded.terrain.free()
+	var loaded_scene := ResourceLoader.load(scene_path, "", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene
+	var instance := loaded_scene.instantiate() as StrataTerrain3D
+	scene.add_child(instance)
+	await process_frame
+	var instance_layer := instance.get_node("Rivers") as StrataLayer
+	check(instance_layer.contributions.size() == 2 and merged(instance_layer, "height", Rect2i(0, 0, 512, 512)) == inline_height and instance_layer.procedural_stale, "the reloaded scene rebuilds the identical merged result, stale until recooked")
+	instance.free()
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(scene_path))
+	a.free(); b.free()
+
+# ─────────────────────────────────────────────
+# Editor preview notification
+# ─────────────────────────────────────────────
+
+func regions_match(terrain: StrataTerrain3D, bridge: StrataEditorPreview) -> bool:
+	var spec := terrain.region_spec()
+	var grid := StrataRegions.grid_size(spec)
+	for y in range(grid.y):
+		for x in range(grid.x):
+			var fresh := StrataRegions.compose_region(terrain, null, Vector2i(x, y), spec)
+			var cached := bridge.get_region(Vector2i(x, y))
+			if not fresh.ok or cached == null: return false
+			for name in spec.maps:
+				if cached.get_image(name).get_data() != fresh.region.get_image(name).get_data(): return false
+	return true
+
+func preview(scene: Node3D) -> void:
+	var built := make_terrain(scene, 512.0)
+	var terrain: StrataTerrain3D = built.terrain
+	var rivers: StrataLayer = built.rivers
+	terrain.region_spacing = 4.0
+	terrain.region_cells = 32
+	var bridge := StrataEditorPreview.new()
+	terrain.add_child(bridge)
+	bridge.terrain = terrain
+	terrain.editor_preview_bridge = bridge
+	var a := Node3D.new(); a.name = "PreviewA"; scene.add_child(a)
+	await process_frame
+	check(bridge.compose_cache() and StrataRegions.grid_size(terrain.region_spec()) == Vector2i(4, 4), "the headless preview cache composes 4 x 4 regions")
+	var far := bridge.get_region(Vector2i(3, 3))
+	var far_revision := far.revision
+	var far_bytes := far.get_image("height").get_data()
+	var stats := bridge.get_stats()
+	var committed := contribute(a, rivers, river(Rect2i(20, 20, 30, 30), -2.0, 0.5))
+	var after := bridge.get_stats()
+	check(committed.ok and after.area_refreshes == stats.area_refreshes + 1 and after.last_area_count == 1, "a contribution notifies the preview with one local area")
+	check(after.full_compiles == stats.full_compiles and after.region_compositions - stats.region_compositions <= 1, "only the touched region is recomposed, no full composition")
+	check(regions_match(terrain, bridge), "the patched cache equals a fresh composition bit for bit")
+	check(bridge.get_region(Vector2i(3, 3)) == far and far.revision == far_revision and far.get_image("height").get_data() == far_bytes, "an untouched region keeps its cache entry and bytes")
+	var moved := contribute(a, rivers, river(Rect2i(200, 20, 120, 30), -2.0, 0.5))
+	var after_move := bridge.get_stats()
+	check(moved.ok and after_move.area_refreshes == after.area_refreshes + 1 and after_move.last_area_count == 2 and after_move.full_compiles == stats.full_compiles, "a move across two tiles notifies two clipped areas")
+	check(regions_match(terrain, bridge) and far.revision == far_revision, "the move restores the old area and patches the new one exactly")
+	var mask_only := StrataContributions.begin(a, "PreviewMask", [rivers], [])
+	var before_mask := bridge.get_stats()
+	check(StrataContributions.commit(mask_only, [{"layer_id": rivers.layer_id, "fields": [field("mask", Rect2i(400, 400, 10, 10), 0.9, "replace")]}]).ok, "a mask-only contribution commits")
+	check(bridge.get_stats().region_compositions == before_mask.region_compositions and bridge.get_stats().full_compiles == stats.full_compiles, "a channel no preview class reads recomposes nothing")
+	check(StrataContributions.remove(rivers, "PreviewA").ok and regions_match(terrain, bridge) and bridge.get_stats().full_compiles == stats.full_compiles, "a removal is patched locally and restores the terrain exactly")
+	terrain.free()
+	a.free()

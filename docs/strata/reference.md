@@ -56,6 +56,59 @@ its value equals what is below it, so painting the same height still pins it.
 
 A cook sets the composition of each channel it publishes from `hegostrata_composition`.
 
+## Contribution layers
+
+A procedural layer with a positive `contribution_spacing` is a *contribution layer*: many
+independent producers (for example one HEGo node per river) each own a bounded contribution
+to it, and the layer's result is their merge. Use it when producers are independent and you
+want to recook one of them without recooking, or re-publishing, the others.
+
+| Property | Meaning |
+| --- | --- |
+| `contribution_spacing` | metres between lattice samples; 0 makes an ordinary procedural layer |
+| `contribution_origin` | terrain-local X/Z of lattice index (0, 0); contributions must not start before it |
+| `contribution_rules` | `{channel: {"merge": rule, "composition": "replace" or "add"}}`; a channel without a rule is refused |
+| `contributions` | the contributions by contributor key (`StrataContribution`), written only by `StrataContributions` |
+
+Every contribution's volumes must lie on the lattice (axis-aligned steps of
+`contribution_spacing`, origin a whole number of steps from `contribution_origin`). Merge
+rules combine only the contributions that own a sample; the terrain below is never read:
+
+| Rule | Overlapping contributions give |
+| --- | --- |
+| `min` | the lowest value: overlapping river beds keep the deepest |
+| `max` | the highest value: overlapping masks keep the strongest |
+| `sum` | the sum: overlapping additive deltas accumulate |
+| `priority` | the value of the contribution with the highest priority (then key) |
+
+A rule does not cut into the terrain by itself. A bed that cuts in is an `add` channel of
+negative deltas merged with `min`, or a `replace` height that owns only the bed.
+
+A cook replaces only its own contribution. The layer is recombined natively
+(`StrataLayerData.merge_tiles`) on just the 256 × 256 sample tiles the old or new
+contribution covers; where no contribution owns a sample any more, the sample is removed,
+so the layers below show again. Moving or deleting a contribution therefore restores the
+terrain it covered exactly, and tiles no contribution touched keep their bytes. An empty
+result (an explicit-empty marker, or volumes that own no sample) or
+`StrataContributions.remove(layer, key)` removes a contribution.
+
+Each contribution is checked like a complete cook: a stale input snapshot, a newer cook by the
+same contributor, a target that is also an input, a changed lattice or rule set, or an
+invalid volume rejects it, and the previous contribution and merged result stay. Cooks by
+other contributors do not make it stale. A contribution layer cannot be the target of an
+ordinary (complete-field) publication, and a cook cannot target both kinds of layer. The
+layer is stale while any contribution is; contributions loaded from disk are stale until
+their producers cook again.
+
+The editor preview is told which tiles changed, in which channels
+(`StrataEditorPreview.refresh_areas`), and recomposes only those parts of the regions, far
+levels and coarse maps; untouched regions keep their cache. The runtime bake is not updated
+incrementally: a contribution marks the published bake stale and the next bake is a full one.
+
+`StrataContributions.begin(host, key, layers, inputs, context)` and `commit(ticket, results)`
+are the scripting API (the results have the shape `StrataProcedural.commit_fields` takes);
+HEGo publishes through them automatically, see [Strata and Houdini](houdini.md#shared-contribution-layers).
+
 ## Layer and terrain state
 
 | Property | On | Meaning |
@@ -108,6 +161,7 @@ Primitive attributes on heightfield volumes exchanged with Houdini:
 | `hegostrata_role` | in, out | `value`, `ownership`, `coverage`, or `empty` for an empty-result marker |
 | `hegostrata_composition` | in, out | `replace` or `add` |
 | `hegostrata_empty` | out | 1 on an empty-result marker |
+| `hegostrata_contribution_priority` | out | integer order of a contribution for the `priority` merge rule (default 0) |
 | `hegostrata_snapshot_mode` | in | `cumulative` or `raw` |
 | `hegostrata_resampled_spacing` | in | the spacing an input channel was resampled to |
 | `_hego_node_path` | in | the source layer's node path |
@@ -601,6 +655,15 @@ With a `storage_directory`, a terrain keeps
 [one file per layer, per cooked channel, for the bake and for the material controls](index.md#where-the-data-lives).
 All are binary `.res` resources, written through a temporary `<name>~.res` file.
 
+A contribution layer stores no merged channel. `<layer>/contributions/` holds one
+`StrataContribution` file per contributor (named after its key plus a hash of it) and
+`manifest.json` (format version, lattice, rules, and each contributor's file and revision).
+A commit writes only the changed contributor's file, then the manifest; a contributor's file
+is deleted only after a manifest without it was written. A failed write keeps the previous
+files. On load the manifest must match the layer's lattice and rules, every listed file must
+load, and the merged result is rebuilt from them; otherwise the layer loads no contributions
+and says why.
+
 ## Limits
 
 | What | Limit |
@@ -616,6 +679,7 @@ All are binary `.res` resources, written through a temporary `<name>~.res` file.
 | Heightfield exchanged with Houdini | 128 Mi samples per volume (`StrataProcedural.MAX_TRANSPORT_FIELD_SAMPLES`; an 8193² lattice at 0.5 m is 67 M). One native dense call takes at most 20 Mi (`MAX_FIELD_SAMPLES`), so larger snapshots and results are composed, validated and imported in row bands (`StrataProcedural.row_bands`) |
 | One input row | 64 Mi samples including companions; `terrain_max_samples` raises it to 512 Mi |
 | One cook's result | 512 Mi samples including ownership companions |
+| Contribution layer merge | 512 MiB of retained tiles per merged layer resource, including the tiles a merge builds before storing them |
 | One Houdini exchange | 512 Mi samples and 64 volumes in total (the island's 1 m material pass moves 18 volumes of 4097² in and 8 out) |
 
 Volumes from Houdini must be dense, scalar, single-slice heightfields with finite values on

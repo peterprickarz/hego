@@ -53,6 +53,14 @@ func volume(path: String, value: float, channel := "height") -> Dictionary:
 	return {"name": channel, "image": image, "sample_origin": Vector3.ZERO, "sample_step_x": Vector3.RIGHT, "sample_step_y": Vector3.BACK, "attrs": attrs, "coordinate_space": "sop_local"}
 
 
+## A volume for the shared contribution layer: an add-composition height delta at [param origin].
+func shared_volume(value: float, origin := Vector3.ZERO) -> Dictionary:
+	var result := volume("../Terrain/Shared", value)
+	result.sample_origin = origin
+	result.attrs[HEGoStrataOutput.COMPOSITION_ATTR] = "add"
+	return result
+
+
 func run() -> void:
 	# The demo project also has the Terrain3D bridge's handlers; the staged project has only
 	# this bridge's.
@@ -159,6 +167,37 @@ func run() -> void:
 	check(editors.size() == 1 and editors[0] is HEGoStrataInputSettings and editors[0].visible, "a terrain input row gets the bridge's settings editor")
 	var row_settings: Dictionary = row.get_extension_settings()
 	check(bool(row_settings.get(HEGoStrataInput.SETTINGS_MARKER, false)) and row_settings.get("terrain_mode") == "cumulative" and row.requires_explicit_cook(), "the row stores terrain settings and cooks only on request")
+
+	# A contribution layer takes each host's cook as that host's own contribution.
+	var shared := StrataLayer.new(); shared.name = "Shared"; shared.procedural = true
+	shared.contribution_spacing = 1.0
+	shared.contribution_rules = {"height": {"merge": "min", "composition": "add"}}
+	terrain.add_child(shared)
+	var river_a := HEGoNode3D.new(); river_a.name = "RiverA"; river_a.asset_name = "Sop/test"; scene.add_child(river_a)
+	var river_b := HEGoNode3D.new(); river_b.name = "RiverB"; river_b.asset_name = "Sop/test"; scene.add_child(river_b)
+	var first := HEGoStrataOutput.publish(river_a, [shared_volume(-1.0)], [], HEGoStrataOutput.signature(river_a))
+	var key_a := String(river_a.get_meta(HEGoStrataOutput.CONTRIBUTOR_META, ""))
+	check(first.ok and not key_a.is_empty() and shared.contributions.has(key_a) and shared.get_node(shared.contributions[key_a].producer_path) == river_a, "a cook into a contribution layer becomes the host's contribution, keyed by its persistent identity")
+	var second := HEGoStrataOutput.publish(river_b, [shared_volume(-2.0, Vector3(2, 0, 2))], [], HEGoStrataOutput.signature(river_b))
+	check(second.ok and shared.contributions.size() == 2, "a second host adds its own contribution")
+	river_a.name = "RiverRenamed"
+	var again := HEGoStrataOutput.publish(river_a, [shared_volume(-3.0)], [], HEGoStrataOutput.signature(river_a))
+	var merged: StrataLayerData = shared.procedural_fields.height.data
+	check(again.ok and shared.contributions.size() == 2 and String(river_a.get_meta(HEGoStrataOutput.CONTRIBUTOR_META)) == key_a, "a renamed host replaces its own contribution")
+	check(merged.get_sample(&"height", Vector2i(0, 0)) == -3.0 and merged.get_sample(&"height", Vector2i(2, 2)) == -2.0, "recooking one host leaves the other's contribution in place")
+	var copy := river_a.duplicate() as HEGoNode3D; copy.name = "RiverCopy"; scene.add_child(copy)
+	var copied := HEGoStrataOutput.publish(copy, [shared_volume(-4.0, Vector3(1, 0, 1))], [], HEGoStrataOutput.signature(copy))
+	check(copied.ok and shared.contributions.size() == 3 and String(copy.get_meta(HEGoStrataOutput.CONTRIBUTOR_META)) != key_a and merged.get_sample(&"height", Vector2i(0, 0)) == -3.0, "a duplicated host gets its own identity instead of replacing the original's contribution")
+	var empty_marker := {"name": "empty", "attrs": {HEGoStrataOutput.TARGET_ATTR: "../Terrain/Shared", HEGoStrataOutput.EMPTY_ATTR: 1, HEGoStrataOutput.ROLE_ATTR: "empty"}}
+	var emptied := HEGoStrataOutput.publish(river_b, [empty_marker], [], HEGoStrataOutput.signature(river_b))
+	check(emptied.ok and shared.contributions.size() == 2 and not merged.has_sample(&"height", Vector2i(3, 3)) and merged.get_sample(&"height", Vector2i(2, 2)) == -4.0, "an explicit-empty cook removes the host's contribution")
+	var mixed := HEGoStrataOutput.publish(river_a, [shared_volume(-5.0), volume("../Terrain/Generated", 1.0)], [], HEGoStrataOutput.signature(river_a))
+	check(not mixed.ok and merged.get_sample(&"height", Vector2i(0, 0)) == -3.0, "a cook cannot mix contribution and complete-field targets")
+	check(not shared.contributions[key_a].stale, "the latest contribution is current")
+	river_a.input_stash = [{"inputs": ["../Terrain/Source"], "settings": settings}]
+	HEGoStrataOutput.poll(scene)
+	check(shared.contributions[key_a].stale and shared.procedural_stale and HEGoStrataOutput.contributions_of(river_a).size() == 1, "the editor poll marks a contribution stale when its producer changed")
+	copy.free(); river_a.free(); river_b.free()
 
 	scene.free()
 	print("HEGO_EXTENSION_POINTS_TEST: %s (%d checks, %d failures)" % ["PASS" if failures == 0 else "FAIL", checks, failures])

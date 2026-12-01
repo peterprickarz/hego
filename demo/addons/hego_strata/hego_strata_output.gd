@@ -18,19 +18,30 @@ extends HEGoOutputHandler
 ## [member StrataLayer.producer_path] and [member StrataLayer.producer_id], the inputs it was
 ## built from, and the host's [method signature]; the bridge's editor plugin uses these to
 ## mark it stale when the host changes ([method poll]), and Strata itself when an input does.
+##
+## A target that is a contribution layer ([method StrataLayer.is_contribution_layer]) receives the
+## cook as this host's contribution instead ([StrataContributions]): it replaces only what this
+## host contributed before, other hosts' contributions stay, and an explicit-empty result removes
+## it. The contributor identity is [method contributor_key], kept in the host's metadata so it
+## survives renaming and moving the node. A cook targets either contribution layers or ordinary
+## procedural layers, not both. An optional integer primitive attribute
+## hegostrata_contribution_priority orders contributions for the priority merge rule.
 
 ## Strata stores its field metadata under plain keys (role, channel, ...). In Houdini the
 ## same values are primitive attributes with this prefix, so they cannot collide with an
 ## HDA's own attributes.
 const ATTR_PREFIX := "hegostrata_"
-const STRATA_KEYS := ["layer_path", "empty", "role", "channel", "composition", "snapshot_mode", "resampled_spacing"]
+const STRATA_KEYS := ["layer_path", "empty", "role", "channel", "composition", "snapshot_mode", "resampled_spacing", "contribution_priority"]
 const TARGET_ATTR := "hegostrata_layer_path"
 const EMPTY_ATTR := "hegostrata_empty"
 const COMPOSITION_ATTR := "hegostrata_composition"
 const ROLE_ATTR := "hegostrata_role"
 const CHANNEL_ATTR := "hegostrata_channel"
+const PRIORITY_ATTR := "hegostrata_contribution_priority"
 ## Primitive attributes fetched with every field.
-const FETCHED_ATTRS := [TARGET_ATTR, EMPTY_ATTR, COMPOSITION_ATTR, ROLE_ATTR, CHANNEL_ATTR]
+const FETCHED_ATTRS := [TARGET_ATTR, EMPTY_ATTR, COMPOSITION_ATTR, ROLE_ATTR, CHANNEL_ATTR, PRIORITY_ATTR]
+## Host metadata holding its persistent contributor identity (see [method contributor_key]).
+const CONTRIBUTOR_META := &"hegostrata_contributor_id"
 ## Key the bridge keeps its per-cook state under in the shared cook dictionary
 ## ([member HEGoOutputContext.cook_state]): [code]inputs[/code], the snapshots
 ## [HEGoStrataInput] uploaded.
@@ -108,6 +119,17 @@ static func publish(host: Node, fields: Array, inputs: Array, host_signature: Di
 		return {"ok": true, "message": "No Strata targets in this cook"}
 	if guard.is_valid() and not bool(guard.call()):
 		return _refuse(host, fields, "The HEGo node changed during this cook")
+	var shared: Array = []
+	for target in routed.targets:
+		if (target.layer as StrataLayer).is_contribution_layer(): shared.append(target.layer)
+	if not shared.is_empty():
+		if shared.size() != routed.targets.size():
+			return _refuse(host, fields, "A cook publishes either to contribution layers or to ordinary procedural layers, not both")
+		var context := {"guard": guard, "signature": host_signature, "priority": _priority_of(fields)}
+		var contribution := StrataContributions.begin(host, contributor_key(host, shared), shared, inputs, context)
+		if not contribution.ok:
+			return _refuse(host, fields, contribution.message)
+		return StrataContributions.commit(contribution, routed.results)
 	var ticket := StrataProcedural.begin_transaction(host, producer_id(host), routed.targets, inputs, {"guard": guard, "signature": host_signature})
 	if not ticket.ok:
 		return _refuse(host, fields, ticket.message)
@@ -182,6 +204,53 @@ static func producer_id(host: Node) -> String:
 	return String(host.owner.get_path_to(host)) if host.owner != null else String(host.get_path())
 
 
+## The stable identity [param host] contributes under to contribution layers, kept in its
+## metadata ([constant CONTRIBUTOR_META], saved with the scene). A host without one adopts the
+## key of a contribution in [param layers] it cooked before (its scene was not saved after the
+## first cook), or gets a new random one. A duplicated host still carrying the original's key,
+## while the original is alive, gets a new one, so the copy never replaces the original's
+## contribution.
+static func contributor_key(host: Node, layers: Array = []) -> String:
+	var key := String(host.get_meta(CONTRIBUTOR_META, ""))
+	if key.is_empty():
+		for layer: StrataLayer in layers:
+			for existing in layer.contributions:
+				var contribution: StrataContribution = layer.contributions[existing]
+				if contribution != null and not contribution.producer_path.is_empty() and layer.get_node_or_null(contribution.producer_path) == host:
+					key = String(existing)
+					break
+			if not key.is_empty(): break
+	else:
+		for layer: StrataLayer in layers:
+			var contribution: StrataContribution = layer.contributions.get(key)
+			if contribution == null or contribution.producer_path.is_empty(): continue
+			var recorded := layer.get_node_or_null(contribution.producer_path)
+			if recorded != null and recorded != host:
+				key = ""
+				break
+	if key.is_empty(): key = Crypto.new().generate_random_bytes(16).hex_encode()
+	if String(host.get_meta(CONTRIBUTOR_META, "")) != key:
+		host.set_meta(CONTRIBUTOR_META, key)
+		# The key is part of the scene; it must be saved for the contribution to stay this host's.
+		if Engine.is_editor_hint() and host.is_inside_tree() and host.get_tree().edited_scene_root != null:
+			var editor := Engine.get_singleton("EditorInterface")
+			if editor != null: editor.call("mark_scene_as_unsaved")
+	return key
+
+
+## The contributions [param host] made: [code][{layer, key}][/code] over the scene under
+## [param root].
+static func contributions_of(host: Node, root: Node = null) -> Array:
+	var result: Array = []
+	if host == null or not host.is_inside_tree(): return result
+	_collect_layers(root if root != null else _scene_root(host), func(layer: StrataLayer):
+		for key in layer.contributions:
+			var contribution: StrataContribution = layer.contributions[key]
+			if contribution != null and not contribution.producer_path.is_empty() and layer.get_node_or_null(contribution.producer_path) == host:
+				result.append({"layer": layer, "key": String(key)}))
+	return result
+
+
 # ─────────────────────────────────────────────
 # Freshness
 # ─────────────────────────────────────────────
@@ -224,6 +293,8 @@ static func watch(host: Node) -> void:
 static func inputs_changed(host: Node) -> void:
 	for layer in published_layers(host):
 		layer.mark_stale(STALE_PRODUCER)
+	for entry in contributions_of(host):
+		StrataContributions.mark_stale(entry.layer, entry.key, STALE_PRODUCER)
 
 
 ## One pass of the bridge's editor watch over the scene under [param root]: marks every current
@@ -239,7 +310,14 @@ static func poll(root: Node) -> void:
 	for terrain in root.get_tree().get_nodes_in_group(StrataTerrain3D.GROUP):
 		if terrain != root and not root.is_ancestor_of(terrain): continue
 		for layer: StrataLayer in terrain.get_layers():
-			if layer.procedural and not layer.procedural_stale and producer_changed(layer):
+			if layer.is_contribution_layer():
+				for key in layer.contributions:
+					var contribution: StrataContribution = layer.contributions[key]
+					if contribution == null or contribution.stale or contribution.producer_signature.is_empty() or contribution.producer_path.is_empty(): continue
+					var producer := layer.get_node_or_null(contribution.producer_path) as HEGoNode3D
+					if producer != null and signature(producer) != contribution.producer_signature:
+						StrataContributions.mark_stale(layer, String(key), STALE_PRODUCER)
+			elif layer.procedural and not layer.procedural_stale and producer_changed(layer):
 				layer.mark_stale(STALE_PRODUCER)
 
 
@@ -284,6 +362,13 @@ static func _signature_of(asset: String, parameters: Variant, inputs: Variant, t
 	var hashing := HashingContext.new(); hashing.start(HashingContext.HASH_SHA256)
 	if parameters is PackedByteArray and not parameters.is_empty(): hashing.update(parameters)
 	return {"asset": asset, "parameters": hashing.finish().hex_encode(), "inputs": inputs.duplicate(true) if inputs is Array else [], "transform": transform if transform is Transform3D else Transform3D()}
+
+## The contribution priority the fields carry (hegostrata_contribution_priority), 0 when none.
+static func _priority_of(fields: Array) -> int:
+	for source in fields:
+		if source is Dictionary and source.get("attrs", {}).has(PRIORITY_ATTR):
+			return int(source.attrs[PRIORITY_ATTR])
+	return 0
 
 static func _names_target(layer: Variant) -> bool:
 	var path: Variant = HEGoNodeUtil.get_attrib_value(layer, "attrs", TARGET_ATTR) if layer is Dictionary else null
