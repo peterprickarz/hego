@@ -8,6 +8,7 @@
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_byte_array.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/packed_float64_array.hpp>
 #include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/string_name.hpp>
 #include <godot_cpp/variant/vector2.hpp>
@@ -39,6 +40,14 @@ public:
         VALUE_FLOAT32 = 0,
         VALUE_UNORM8 = 1,
         VALUE_UNORM16 = 2,
+    };
+    // How merge_tiles combines the samples several sources own at one index.
+    enum MergeRule {
+        MERGE_MIN = 0,
+        MERGE_MAX = 1,
+        MERGE_SUM = 2,
+        // The last owning source in array order wins.
+        MERGE_PRIORITY = 3,
     };
     static constexpr int64_t MAX_DENSE_SAMPLES = 20 * 1024 * 1024;
 
@@ -89,6 +98,16 @@ public:
     bool erase_dense(godot::StringName p_channel, godot::Vector2i p_index_origin, const godot::Ref<godot::Image> &p_mask);
     bool restore_dense(godot::StringName p_channel, godot::Vector2i p_index_origin, const godot::Ref<godot::Image> &p_image, const godot::Ref<godot::Image> &p_ownership);
     godot::Rect2i get_owned_rect(godot::StringName p_channel) const;
+    // Keys (tile coordinates, TILE_SIZE samples per side) of the tiles holding owned samples.
+    godot::Array get_owned_tiles(godot::StringName p_channel) const;
+    // Recombines exactly the listed tiles of p_channel from p_sources (resources on this
+    // resource's index lattice): a sample is owned where at least one source owns it and its
+    // value is p_rule over the owning sources (value + that source's offset); where no source
+    // owns it the sample is erased, so whatever lies below shows again. Tiles outside the list
+    // are never read or written, and a listed tile whose content does not change keeps its
+    // bytes. Everything is validated before anything changes; one change is emitted when a tile
+    // changed. Returns {ok, message, changed: Array[Vector2i], owned}.
+    godot::Dictionary merge_tiles(godot::StringName p_channel, const godot::Array &p_sources, const godot::PackedFloat64Array &p_offsets, int64_t p_rule, const godot::Array &p_tiles);
     static godot::Dictionary validate_dense(const godot::Ref<godot::Image> &p_image, const godot::Ref<godot::Image> &p_ownership = godot::Ref<godot::Image>());
     // Registry-order scalar fields (1 to 32), one lattice up to 20 Mi samples (aggregate input at most 256 Mi samples). Mechanical top4
     // selection only; all habitat/placement rules remain in the producer.
@@ -180,5 +199,6 @@ private:
 } // namespace Strata
 
 VARIANT_ENUM_CAST(Strata::StrataLayerData::ValueFormat);
+VARIANT_ENUM_CAST(Strata::StrataLayerData::MergeRule);
 
 #endif

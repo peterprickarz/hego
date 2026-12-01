@@ -16,6 +16,10 @@ using namespace godot;
 
 namespace Strata {
 
+namespace {
+constexpr int64_t MERGE_BUDGET_BYTES = 512LL * 1024 * 1024;
+} // namespace
+
 StrataLayerData::StrataLayerData() {
     set_local_to_scene(true);
 }
@@ -50,6 +54,8 @@ void StrataLayerData::_bind_methods() {
     ClassDB::bind_method(D_METHOD("erase_dense", "channel", "index_origin", "mask"), &StrataLayerData::erase_dense);
     ClassDB::bind_method(D_METHOD("restore_dense", "channel", "index_origin", "image", "ownership"), &StrataLayerData::restore_dense);
     ClassDB::bind_method(D_METHOD("get_owned_rect", "channel"), &StrataLayerData::get_owned_rect);
+    ClassDB::bind_method(D_METHOD("get_owned_tiles", "channel"), &StrataLayerData::get_owned_tiles);
+    ClassDB::bind_method(D_METHOD("merge_tiles", "channel", "sources", "offsets", "rule", "tiles"), &StrataLayerData::merge_tiles);
     ClassDB::bind_static_method("StrataLayerData", D_METHOD("validate_dense", "image", "ownership"), &StrataLayerData::validate_dense, DEFVAL(Ref<Image>()));
     ClassDB::bind_static_method("StrataLayerData", D_METHOD("pack_material_weights", "images", "weights_format"), &StrataLayerData::pack_material_weights, DEFVAL(int64_t(Image::FORMAT_RGBAF)));
     ClassDB::bind_static_method("StrataLayerData", D_METHOD("pack_material_weights_sparse", "images", "weights_format"), &StrataLayerData::pack_material_weights_sparse, DEFVAL(int64_t(Image::FORMAT_RGBAF)));
@@ -62,6 +68,11 @@ void StrataLayerData::_bind_methods() {
     BIND_ENUM_CONSTANT(VALUE_FLOAT32);
     BIND_ENUM_CONSTANT(VALUE_UNORM8);
     BIND_ENUM_CONSTANT(VALUE_UNORM16);
+    BIND_ENUM_CONSTANT(MERGE_MIN);
+    BIND_ENUM_CONSTANT(MERGE_MAX);
+    BIND_ENUM_CONSTANT(MERGE_SUM);
+    BIND_ENUM_CONSTANT(MERGE_PRIORITY);
+    ClassDB::bind_integer_constant(get_class_static(), StringName(), "TILE_SIZE", TILE_SIZE);
     // Godot omits properties equal to their class defaults. Serializing a
     // standalone version=1 property would therefore lose the declaration.
     // Persist one complete snapshot instead: every nondefault payload carries
@@ -639,6 +650,183 @@ void StrataLayerData::restore(const Dictionary &p_snapshot) {
         formats = std::move(decoded_formats);
         mark_changed();
     }
+}
+
+Array StrataLayerData::get_owned_tiles(StringName p_channel) const {
+    Array result;
+    const auto found = channels.find(String(p_channel));
+    if (found == channels.end()) {
+        return result;
+    }
+    for (const auto &entry : found->second) {
+        if (entry.second.owned_count > 0) {
+            result.push_back(Vector2i(entry.first.first, entry.first.second));
+        }
+    }
+    return result;
+}
+
+Dictionary StrataLayerData::merge_tiles(StringName p_channel, const Array &p_sources, const PackedFloat64Array &p_offsets, int64_t p_rule, const Array &p_tiles) {
+    Dictionary result;
+    result["ok"] = false;
+    result["changed"] = Array();
+    result["owned"] = int64_t(0);
+    const String name = p_channel;
+    const auto fail = [&result](const String &p_message) {
+        result["message"] = p_message;
+        return result;
+    };
+    if (name.is_empty()) {
+        return fail("Merge needs a channel name");
+    }
+    if (p_rule < MERGE_MIN || p_rule > MERGE_PRIORITY) {
+        return fail("Unknown merge rule");
+    }
+    if (!p_offsets.is_empty() && p_offsets.size() != p_sources.size()) {
+        return fail("Merge offsets must be empty or one per source");
+    }
+    std::vector<const Channel *> sources;
+    std::vector<double> offsets;
+    sources.reserve(size_t(p_sources.size()));
+    offsets.reserve(size_t(p_sources.size()));
+    for (int64_t index = 0; index < p_sources.size(); ++index) {
+        const Variant entry = p_sources[index];
+        Object *object = entry.get_type() == Variant::OBJECT ? static_cast<Object *>(entry) : nullptr;
+        const StrataLayerData *source = Object::cast_to<StrataLayerData>(object);
+        if (source == nullptr) {
+            return fail("Merge sources must be StrataLayerData resources");
+        }
+        if (source == this) {
+            return fail("A resource cannot merge into itself");
+        }
+        const double offset = p_offsets.is_empty() ? 0.0 : p_offsets[index];
+        if (!std::isfinite(offset)) {
+            return fail("Merge offsets must be finite");
+        }
+        const auto found = source->channels.find(name);
+        sources.push_back(found == source->channels.end() ? nullptr : &found->second);
+        offsets.push_back(offset);
+    }
+    constexpr int32_t min_tile = std::numeric_limits<int32_t>::min() / TILE_SIZE;
+    constexpr int32_t max_tile = std::numeric_limits<int32_t>::max() / TILE_SIZE;
+    std::set<TileKey> keys;
+    for (int64_t index = 0; index < p_tiles.size(); ++index) {
+        const Variant entry = p_tiles[index];
+        if (entry.get_type() != Variant::VECTOR2I) {
+            return fail("Merge tiles must be Vector2i tile coordinates");
+        }
+        const Vector2i key = entry;
+        if (key.x < min_tile || key.x > max_tile || key.y < min_tile || key.y > max_tile) {
+            return fail("Merge tile coordinates exceed the signed sample index range");
+        }
+        keys.insert(TileKey(key.x, key.y));
+    }
+    const int format = format_of(name);
+    // Merged tiles replace tiles of this channel; only tiles it does not hold yet add storage.
+    // The merge holds every new tile before it stores any, so both count against the budget.
+    const auto existing = channels.find(name);
+    int64_t growth = 0;
+    for (const TileKey &key : keys) {
+        growth += tile_bytes(format);
+        if (existing == channels.end() || existing->second.find(key) == existing->second.end()) {
+            growth += tile_bytes(format);
+        }
+    }
+    if (retained_bytes() + growth > MERGE_BUDGET_BYTES) {
+        return fail("Merged tiles exceed the 512 MiB retained tile budget");
+    }
+    // Every merged tile is built before any is stored, so a rejected value changes nothing.
+    std::vector<std::pair<TileKey, Tile>> merged;
+    merged.reserve(keys.size());
+    std::vector<double> accumulated(TILE_SAMPLE_COUNT);
+    std::vector<uint8_t> owned(TILE_SAMPLE_COUNT);
+    int64_t owned_total = 0;
+    for (const TileKey &key : keys) {
+        std::fill(owned.begin(), owned.end(), uint8_t(0));
+        for (size_t source = 0; source < sources.size(); ++source) {
+            if (sources[source] == nullptr) {
+                continue;
+            }
+            const auto tile_it = sources[source]->find(key);
+            if (tile_it == sources[source]->end() || tile_it->second.owned_count == 0) {
+                continue;
+            }
+            const Tile &tile = tile_it->second;
+            const double offset = offsets[source];
+            for (int sample = 0; sample < TILE_SAMPLE_COUNT; ++sample) {
+                if (!tile.ownership[sample]) {
+                    continue;
+                }
+                const double value = double(tile.value(sample)) + offset;
+                if (!owned[sample]) {
+                    accumulated[sample] = value;
+                    owned[sample] = 1;
+                    continue;
+                }
+                switch (p_rule) {
+                    case MERGE_MIN:
+                        accumulated[sample] = std::min(accumulated[sample], value);
+                        break;
+                    case MERGE_MAX:
+                        accumulated[sample] = std::max(accumulated[sample], value);
+                        break;
+                    case MERGE_SUM:
+                        accumulated[sample] += value;
+                        break;
+                    default:
+                        accumulated[sample] = value;
+                        break;
+                }
+            }
+        }
+        Tile tile(format);
+        for (int sample = 0; sample < TILE_SAMPLE_COUNT; ++sample) {
+            if (!owned[sample]) {
+                continue;
+            }
+            const double value = accumulated[sample];
+            if (!std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max()) {
+                return fail("A merged value is not a finite float32 value");
+            }
+            tile.store(sample, float(value));
+            tile.ownership[sample] = 1;
+            ++tile.owned_count;
+        }
+        owned_total += tile.owned_count;
+        merged.emplace_back(key, std::move(tile));
+    }
+    Array changed;
+    Channel &channel = channels[name];
+    for (auto &entry : merged) {
+        const auto found = channel.find(entry.first);
+        if (entry.second.owned_count == 0) {
+            if (found != channel.end()) {
+                channel.erase(found);
+                changed.push_back(Vector2i(entry.first.first, entry.first.second));
+            }
+            continue;
+        }
+        if (found != channel.end()) {
+            if (found->second == entry.second) {
+                continue;
+            }
+            found->second = std::move(entry.second);
+        } else {
+            channel.emplace(entry.first, std::move(entry.second));
+        }
+        changed.push_back(Vector2i(entry.first.first, entry.first.second));
+    }
+    if (channel.empty()) {
+        channels.erase(name);
+    }
+    result["ok"] = true;
+    result["message"] = String("Merged ") + String::num_int64(int64_t(keys.size())) + " tiles, " + String::num_int64(changed.size()) + " changed";
+    result["changed"] = changed;
+    result["owned"] = owned_total;
+    if (!changed.is_empty()) {
+        mark_channel_changed(name);
+    }
+    return result;
 }
 
 int64_t StrataLayerData::get_revision() const { return revision; }
