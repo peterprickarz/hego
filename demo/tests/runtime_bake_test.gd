@@ -470,7 +470,7 @@ func run() -> void:
 	file.store_string(JSON.stringify({"transform": var_to_str(terrain.transform), "revision": data.bake_revision, "rows": expected_rows, "nav_from": [-18.0, -10.0], "nav_to": [20.0, -13.0], "profiles": data.get_nav_profile_names().map(func(name: StringName) -> String: return String(name)), "hashes": payload_hashes(data)}))
 	file.close()
 	# Storage: publishing with a storage directory writes the regions next to the manifest, the
-	# terrain keeps working from them, a rebake with fewer regions removes the stale files and
+	# terrain keeps working from them, a rebake with fewer regions retains prior generations and
 	# a format 1 manifest is refused.
 	var storage := "user://bake_storage_test"
 	if DirAccess.dir_exists_absolute(storage.path_join("regions")):
@@ -479,7 +479,7 @@ func run() -> void:
 	var stored := StrataBake.bake(terrain, options)
 	check(stored.ok and terrain.runtime_data.regions.is_empty() and terrain.runtime_data.region_directory == storage + "/regions", "a storage directory moves the regions into files: %s" % stored.get("message"))
 	var stored_files := DirAccess.get_files_at(storage + "/regions")
-	check(stored_files.size() == 12 and FileAccess.file_exists(storage + "/runtime_data.res") and stored_files.has("region_2_1.res") and stored_files.has("region_2_1.lod.res"), "manifest, six region files and six lod files exist: %s" % [stored_files])
+	check(stored_files.size() == 12 and FileAccess.file_exists(storage + "/runtime_data.res") and stored_files.has(terrain.runtime_data.full_region_path(Vector2i(2, 1)).get_file()) and stored_files.has(terrain.runtime_data.lod_region_path(Vector2i(2, 1)).get_file()), "manifest, six region files and six lod files exist: %s" % [stored_files])
 	check(terrain.runtime_data.validate(true).ok and payload_hashes(terrain.runtime_data) == payload_hashes(data), "the published bake serves identical bytes from memory")
 	var loaded_bake := StrataStorage.load_runtime_data(terrain)
 	check(loaded_bake != null and loaded_bake.regions.is_empty() and loaded_bake.validate(true).ok and payload_hashes(loaded_bake) == payload_hashes(data), "the saved manifest reloads and loads its regions from files")
@@ -493,7 +493,7 @@ func run() -> void:
 	check(exported_embedded.ok and exported_embedded.data.regions.size() == 6 and payload_hashes(exported_embedded.data) == payload_hashes(data), "an export of an external bake embeds its regions by default")
 	exported_embedded.root.free()
 	var smaller := StrataBake.bake(terrain, {"region_cells": 32})
-	check(smaller.ok and DirAccess.get_files_at(storage + "/regions").size() == 4, "a rebake with a 2 x 1 grid removes the stale region files: %s" % [DirAccess.get_files_at(storage + "/regions")])
+	check(smaller.ok and terrain.runtime_data.referenced_region_files().size() == 4 and DirAccess.get_files_at(storage + "/regions").size() == 16 and loaded_bake.validate(true).ok, "a rebake with a 2 x 1 grid names only its four files and keeps the prior manifest loadable")
 	directory_bakes(options, data)
 	var legacy := FileAccess.open(storage + "/runtime_data.res", FileAccess.WRITE)
 	legacy.close()
@@ -555,8 +555,8 @@ func directory_bakes(options: Dictionary, embedded: StrataRuntimeData) -> void:
 	for y in range(data.grid.y):
 		for x in range(data.grid.x):
 			var xy := Vector2i(x, y)
-			var full := ResourceLoader.load(small.region_directory.path_join(StrataRuntimeData.REGION_FILE % [x, y]), "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRegionData
-			var lod := ResourceLoader.load(small.region_directory.path_join(StrataRuntimeData.LOD_REGION_FILE % [x, y]), "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRegionData
+			var full := ResourceLoader.load(data.full_region_path(xy), "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRegionData
+			var lod := ResourceLoader.load(data.lod_region_path(xy), "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRegionData
 			if full == null or lod == null or not full.validate().ok or not lod.validate().ok or full.first_level != 0 or lod.first_level != 2: lod_ok = false; continue
 			var source: StrataRegionData = reference.data.regions[xy]
 			for name in source.map_names():
@@ -575,33 +575,34 @@ func directory_bakes(options: Dictionary, embedded: StrataRuntimeData) -> void:
 	large.region_directory = root_path.path_join("large/regions")
 	large.bake_batch = 1000
 	var large_bake := StrataBake.compile(terrain, large)
-	var identical: bool = large_bake.ok and large_bake.report.batches == 1 and large_bake.report.peak_regions_in_memory == 6 and DirAccess.get_files_at(large.region_directory) == listed
-	# Files carry their own path inside, so they are compared by what they load as.
-	for file in listed:
-		if not same_region(large.region_directory.path_join(file), small.region_directory.path_join(file)): identical = false
+	var identical: bool = large_bake.ok and large_bake.report.batches == 1 and large_bake.report.peak_regions_in_memory == 6 and DirAccess.get_files_at(large.region_directory).size() == listed.size()
+	# Immutable generation names differ; compare the corresponding manifest paths by content.
+	for xy in data.region_files:
+		if not same_region(large_bake.data.full_region_path(xy), data.full_region_path(xy)) or not same_region(large_bake.data.lod_region_path(xy), data.lod_region_path(xy)): identical = false
 	check(identical and large_bake.data.coarse_maps == data.coarse_maps and large_bake.data.region_extrema == data.region_extrema, "a 2-region batch and a 1000-region batch write identical files (same loaded content)")
 	# A rejected bake keeps the previous files and removes its staging directory.
-	var before := file_bytes(large.region_directory.path_join("region_0_0.res"))
+	var before := file_bytes(large_bake.data.full_region_path(Vector2i.ZERO))
+	var large_files := DirAccess.get_files_at(large.region_directory)
 	var rejecting := large.duplicate()
 	rejecting.bake_batch = 2
 	rejecting.progress = func(done: int, _total: int) -> void:
 		if done == 2: rough.data.set_sample(&"height", Vector2i(0, 0), 9.0)
 	var rejected := StrataBake.compile(terrain, rejecting)
 	check(not rejected.ok and "changed" in String(rejected.message), "a stack edit during the bake is rejected: %s" % rejected.get("message", ""))
-	check(not DirAccess.dir_exists_absolute(large.region_directory + StrataBake.STAGING_SUFFIX) and file_bytes(large.region_directory.path_join("region_0_0.res")) == before and DirAccess.get_files_at(large.region_directory) == listed, "the rejected bake left the previous files and no staging directory")
+	check(not DirAccess.dir_exists_absolute(large.region_directory + StrataBake.STAGING_SUFFIX) and file_bytes(large_bake.data.full_region_path(Vector2i.ZERO)) == before and DirAccess.get_files_at(large.region_directory) == large_files, "the rejected bake left the previous files and no staging directory")
 	rough.data.set_sample(&"height", Vector2i(0, 0), 2.0 * sin(0.0) - 1.5)
 	# Level options and budgets.
 	var one := options.duplicate()
 	one.region_directory = root_path.path_join("one/regions")
 	one.lod_level = 1
 	var lod_one := StrataBake.compile(terrain, one)
-	var lod_one_region := ResourceLoader.load(one.region_directory.path_join("region_1_1.lod.res"), "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRegionData
+	var lod_one_region := ResourceLoader.load(lod_one.data.lod_region_path(Vector2i(1, 1)), "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRegionData
 	check(lod_one.ok and lod_one.data.lod_level == 1 and lod_one_region != null and lod_one_region.first_level == 1 and lod_one_region.validate().ok and lod_one_region.get_image("height", 1) != null and lod_one_region.get_image("height", 0) == null, "lod_level 1 writes lod files from level 1")
 	var none := options.duplicate()
 	none.region_directory = root_path.path_join("none/regions")
 	none.lod_level = 0
 	var no_lod := StrataBake.compile(terrain, none)
-	check(no_lod.ok and no_lod.report.written_files == 6 and not FileAccess.file_exists(none.region_directory.path_join("region_0_0.lod.res")), "lod_level 0 writes no lod files")
+	check(no_lod.ok and no_lod.report.written_files == 6 and not FileAccess.file_exists(no_lod.data.lod_region_path(Vector2i.ZERO)), "lod_level 0 writes no lod files")
 	for bad in [3, 5, -1]:
 		var rejected_level := options.duplicate()
 		rejected_level.region_directory = root_path.path_join("bad/regions")

@@ -199,6 +199,7 @@ static func begin(host: Node, key: String, targets: Array, inputs: Array, contex
 		var layer := target as StrataLayer
 		if not is_instance_valid(layer) or not layer.is_inside_tree() or not layer.get_parent() is StrataTerrain3D or not layer.is_contribution_layer():
 			return _error("Every contribution target must be a contribution layer of a Strata terrain")
+		if not layer.contribution_load_error.is_empty(): return _error("Saved contributions need recovery: " + layer.contribution_load_error)
 		if not layer.data.get_channel_names().is_empty(): return _error("A contribution layer contains manual data; move those edits to a manual layer")
 		var identity := layer.ensure_identity()
 		for sibling in (layer.get_parent() as StrataTerrain3D).get_layers():
@@ -265,6 +266,7 @@ static func _current(state: Dictionary) -> bool:
 		var target: Dictionary = state.targets[identity]
 		var layer: StrataLayer = target.ref.get_ref()
 		if not is_instance_valid(layer) or not layer.is_inside_tree() or not layer.is_contribution_layer(): return false
+		if not layer.contribution_load_error.is_empty(): return false
 		if _layer_state(layer) != target.state: return false
 		if int(_generations.get(_generation_key(layer, state.key), 0)) != int(state.generations[identity]): return false
 	var guard: Callable = state.context.get("guard", Callable())
@@ -405,6 +407,7 @@ static func commit(ticket: Dictionary, results: Array) -> Dictionary:
 ## in flight is made stale. Returns [code]{ok, message, changed}[/code].
 static func remove(layer: StrataLayer, key: String) -> Dictionary:
 	if not is_instance_valid(layer) or not layer.is_contribution_layer(): return _error("Not a contribution layer")
+	if not layer.contribution_load_error.is_empty(): return _error("Saved contributions need recovery: " + layer.contribution_load_error)
 	var generation_key := _generation_key(layer, key)
 	_generations[generation_key] = int(_generations.get(generation_key, 0)) + 1
 	var owner_key := _owner_key(layer)
@@ -420,6 +423,7 @@ static func remove(layer: StrataLayer, key: String) -> Dictionary:
 ## the terrain it covered shows what lies below. Each change is a new revision, saved like a commit.
 static func set_enabled(layer: StrataLayer, key: String, enabled: bool) -> Dictionary:
 	if not is_instance_valid(layer) or not layer.is_contribution_layer(): return _error("Not a contribution layer")
+	if not layer.contribution_load_error.is_empty(): return _error("Saved contributions need recovery: " + layer.contribution_load_error)
 	var existing: StrataContribution = layer.contributions.get(key)
 	if existing == null: return _error("No contribution %s on %s" % [key, layer.name])
 	if existing.enabled == enabled: return {"ok": true, "message": "Contribution %s is already %s" % [key, "enabled" if enabled else "disabled"], "changed": {}}
@@ -437,6 +441,7 @@ static func set_enabled(layer: StrataLayer, key: String, enabled: bool) -> Dicti
 ## [method set_enabled] from the user action that deletes or disables a producer.
 static func replace(layer: StrataLayer, key: String, contribution: StrataContribution) -> Dictionary:
 	if not is_instance_valid(layer) or not layer.is_contribution_layer(): return _error("Not a contribution layer")
+	if not layer.contribution_load_error.is_empty(): return _error("Saved contributions need recovery: " + layer.contribution_load_error)
 	if not valid_key(key): return _error("Invalid contributor key")
 	if contribution == null: return remove(layer, key)
 	var checked := contribution.check()
@@ -503,6 +508,7 @@ static func _apply(key: String, changes: Array, verb: String, fresh: bool = fals
 	var plans: Array = []
 	for change in changes:
 		var layer: StrataLayer = change.layer
+		if not layer.contribution_load_error.is_empty(): return _error("Saved contributions need recovery: " + layer.contribution_load_error)
 		var next: StrataContribution = change.contribution
 		var previous: StrataContribution = layer.contributions.get(key)
 		var after := layer.contributions.duplicate()

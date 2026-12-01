@@ -1,4 +1,5 @@
 extends SceneTree
+## About 3 seconds on the Windows workstation (Godot 4.8 rc1, headless).
 ## Shared contribution layers (StrataContributions): independent producers publishing bounded
 ## contributions into one procedural layer. Headless, no HEGo/Houdini. Artificial fixtures only:
 ## a flat manual base and rectangular contributions on a 1 m lattice; covers non-overlapping,
@@ -342,7 +343,42 @@ func persistence(scene: Node3D) -> void:
 	var mismatched := make_terrain(scene, 512.0, STORAGE, rivers_id)
 	await process_frame
 	check((mismatched.rivers as StrataLayer).contributions.is_empty() and (mismatched.rivers as StrataLayer).procedural_status.contains("not loaded"), "a revision mismatch between manifest and file fails the whole set")
+	check_rejected_storage(mismatched.terrain, mismatched.rivers, a, "revision mismatch")
 	mismatched.terrain.free()
+	writer = FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(good_manifest); writer.close()
+
+	# Earlier experimental formats are rejected and retained, never swept as an empty set.
+	var unsupported: Dictionary = JSON.parse_string(good_manifest)
+	unsupported.format_version = 1
+	writer = FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(JSON.stringify(unsupported)); writer.close()
+	var old_format := make_terrain(scene, 512.0, STORAGE, rivers_id)
+	await process_frame
+	check(not (old_format.rivers as StrataLayer).contribution_load_error.is_empty(), "an earlier contribution format is rejected explicitly")
+	check_rejected_storage(old_format.terrain, old_format.rivers, a, "old experimental format")
+	old_format.terrain.free()
+	writer = FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(good_manifest); writer.close()
+
+	# A rejected read also blocks a transaction prepared before storage was damaged.
+	var healthy := make_terrain(scene, 512.0, STORAGE, rivers_id)
+	await process_frame
+	var recovery_layer: StrataLayer = healthy.rivers
+	var pending := StrataContributions.begin(a, "SavedA", [recovery_layer], [])
+	var before_corruption := recovery_layer.contributions.duplicate()
+	writer = FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string("{corrupt"); writer.close()
+	check(not StrataStorage.load_contributions(healthy.terrain, recovery_layer).ok and recovery_layer.contributions == before_corruption, "a corrupted manifest read retains the existing in-memory set")
+	check(not StrataContributions.commit(pending, [{"layer_id": recovery_layer.layer_id, "fields": [], "explicit_empty": true}]).ok, "a rejected load blocks an already prepared contribution transaction")
+	check_rejected_storage(healthy.terrain, recovery_layer, a, "corrupt manifest")
+	writer = FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(good_manifest); writer.close()
+	check(StrataStorage.reload_contributions(healthy.terrain, recovery_layer).ok and recovery_layer.contribution_load_error.is_empty() and StrataStorage.save_contributions(healthy.terrain, recovery_layer).ok, "an explicit successful reload after repair clears the save/commit block")
+	healthy.terrain.free()
+
+	# A missing manifest with remaining resource files must not be treated as a new empty set.
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(manifest_path))
+	var missing_manifest := make_terrain(scene, 512.0, STORAGE, rivers_id)
+	await process_frame
+	check(not (missing_manifest.rivers as StrataLayer).contribution_load_error.is_empty(), "orphan contribution files cause a missing manifest to be rejected")
+	check_rejected_storage(missing_manifest.terrain, missing_manifest.rivers, a, "missing manifest")
+	missing_manifest.terrain.free()
 	writer = FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(good_manifest); writer.close()
 
 	# Damaged storage: a missing contributor file loads nothing rather than a partial merge.
@@ -350,6 +386,7 @@ func persistence(scene: Node3D) -> void:
 	var damaged := make_terrain(scene, 512.0, STORAGE, rivers_id)
 	await process_frame
 	check((damaged.rivers as StrataLayer).contributions.is_empty() and (damaged.rivers as StrataLayer).procedural_status.contains("missing"), "a missing contributor file fails the whole set loudly")
+	check_rejected_storage(damaged.terrain, damaged.rivers, a, "missing contribution file")
 	damaged.terrain.free()
 	_wipe(STORAGE)
 
@@ -418,7 +455,7 @@ func preview(scene: Node3D) -> void:
 	check(bridge.get_region(Vector2i(3, 3)) == far and far.revision == far_revision and far.get_image("height").get_data() == far_bytes, "an untouched region keeps its cache entry and bytes")
 	var moved := contribute(a, rivers, river(Rect2i(200, 20, 120, 30), -2.0, 0.5))
 	var after_move := bridge.get_stats()
-	check(moved.ok and after_move.area_refreshes == after.area_refreshes + 1 and after_move.last_area_count == 2 and after_move.full_compiles == stats.full_compiles, "a move across two tiles notifies two clipped areas")
+	check(moved.ok and after_move.area_refreshes == after.area_refreshes + 1 and after_move.last_area_count == 3 and after_move.full_compiles == stats.full_compiles, "a move notifies the old area and the two new tile clips without filling the gap")
 	check(regions_match(terrain, bridge) and far.revision == far_revision, "the move restores the old area and patches the new one exactly")
 	var mask_only := StrataContributions.begin(a, "PreviewMask", [rivers], [])
 	var before_mask := bridge.get_stats()
@@ -598,3 +635,15 @@ func dependency_registry(scene: Node3D) -> void:
 	q_rivers = StrataProcedural.create_snapshot(rivers, "cumulative", {"channels": ["height"], "spacing": 8.0})
 	check(StrataProcedural.begin_transaction(q, "Q", [{"layer": gen2}], [q_rivers]).ok and not StrataContributions.replace(rivers, "K", saved).ok and not rivers.contributions.has("K"), "an undo that now closes a cycle is refused without restoring samples")
 	terrain.free(); k.free(); p.free(); q.free()
+
+## Rejected disk state stays byte-identical across automatic saves and mutation attempts.
+func check_rejected_storage(terrain: StrataTerrain3D, layer: StrataLayer, host: Node, label: String) -> void:
+	var folder := StrataStorage.contributions_directory(terrain, layer)
+	var files := DirAccess.get_files_at(folder)
+	var bytes := {}
+	for file in files: bytes[file] = FileAccess.get_file_as_bytes(folder.path_join(file))
+	check(not StrataStorage.save_all(terrain).ok and not StrataStorage.save_contributions(terrain, layer).ok, label + " blocks automatic and explicit saves")
+	check(not StrataContributions.begin(host, "SavedA", [layer], []).ok and not StrataContributions.remove(layer, "SavedA").ok and not StrataContributions.replace(layer, "SavedA", null).ok and not StrataContributions.set_enabled(layer, "SavedA", false).ok, label + " blocks contribution mutations")
+	var same := DirAccess.get_files_at(folder) == files
+	for file in files: same = same and FileAccess.get_file_as_bytes(folder.path_join(file)) == bytes[file]
+	check(same, label + " preserves the rejected manifest and every remaining contributor file")

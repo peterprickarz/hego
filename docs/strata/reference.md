@@ -164,7 +164,7 @@ spacing, region size, maps, material channels, macro) differs from the bake's. I
 into a full bake on its own; the report says how many of how many regions it recomposed.
 
 With a storage directory, new, uniquely named region files are written first and the runtime
-manifest is replaced last (one rename); superseded files are deleted only afterwards. A failure
+manifest is replaced last (one rename); superseded region files remain for other saved references. A failure
 removes the new files and keeps the previous bake in memory and on disk. Embedded bakes are
 updated in memory (and saved whole when they live in the storage directory).
 
@@ -174,7 +174,7 @@ Followers react to `StrataTerrain3D.runtime_regions_updated(regions, areas, coar
 | --- | --- |
 | `StrataRegionStreamer` | rebinds updated resident regions into their existing slots and patches affected coarse texels; a threaded load of an old file is discarded and loaded again |
 | `StrataCollision` | rebuilds only the resident chunks over the updated regions (new shapes built before any is swapped) |
-| `StrataNavigation` | rebakes only the resident tiles over them; tracked navigation releases them and its next tracking step bakes them again |
+| `StrataNavigation` | rebakes requested tiles whose padded bake sources reach the updated regions, including formerly empty tiles; tracked navigation releases them for the next tracking step |
 
 A `StrataRenderer` configured directly from runtime data follows the same update signal. Both
 paths preserve unrelated surface-cache pages and texture bindings. Coarse textures upload in
@@ -741,12 +741,30 @@ the previous manifest and its files stay: a reload gets the previous generation,
 newer result stays in memory marked unsaved until a later save succeeds. On load the manifest
 must name the layer's identity and match its lattice and rules, and every listed file must exist, name its
 contributor and hold exactly the revision the manifest records; otherwise the layer loads no
-contributions and says why. `StrataStorage.save_procedural_fields` saves a contribution layer's
+contributions and says why. A rejected load blocks saves and contribution mutations (including
+already prepared cooks), preserving the manifest and remaining files. Repair or restore the
+saved set, then explicitly call `StrataStorage.reload_contributions(terrain, layer)`; only a
+complete successful reload clears the block. A missing manifest alongside contributor files
+is also rejected. Format 2 records the immutable revision-file contract; earlier experimental
+formats are rejected and retained, with no automatic migration or deletion.
+`StrataStorage.save_procedural_fields` saves a contribution layer's
 contributions, never its merged result.
 
 A local runtime update names new region files (`region_<i>_<j>.u<revision>.<token>.res`, with
-`.lod.res`) in the manifest's `region_files`; a full bake replaces all of them with
-`region_<i>_<j>.res`.
+`.lod.res`) in the manifest's `region_files`; full bakes and embedded-to-directory saves use
+`region_<i>_<j>.b<token>.res` generations. All published region files are immutable and retained:
+other saved scenes, exported/shared manifests and threaded readers may still reference them.
+There is no automatic region garbage collection. Reclaim space only by retiring an entire
+bake directory after removing every scene/export reference and stopping its readers.
+
+Storage-backed full publication writes the manifest before changing the live bake. A failed
+manifest write returns failure and preserves both the prior live bake and its disk generation;
+unused files from the attempted full generation may remain. Local updates write the storage
+manifest only while it owns the runtime resource path. A scene-embedded resource or a shared
+resource saved elsewhere updates in memory and marks the editor scene unsaved; its result
+reports `manifest_saved: false`, so callers must save that scene/resource to persist the update.
+The previous saved generation remains loadable even if the session is closed without saving.
+Independent exports keep their own generation until explicitly exported again.
 
 ## Limits
 

@@ -93,8 +93,8 @@ static func _error(message: String) -> Dictionary:
 ## built, their coarse cores stitched into the terrain-wide coarse maps, their extrema and
 ## navigation counts recorded, and their files (region_<i>_<j>.res and .lod.res) written into a
 ## staging directory next to the target; the batch is then dropped. When the whole stack is
-## still the one that was captured, the staged files replace the target's region files (files
-## of regions the grid no longer has are removed). A rejected bake therefore leaves the
+## still the one that was captured, the staged files receive unique generation names in the target. Earlier generations
+## remain readable by saved scenes, exports and threaded loads. A rejected bake therefore leaves the
 ## previous files and manifest untouched and removes its staging directory. The result's data
 ## holds no embedded regions, region_directory set, and report.written_files, disk_bytes,
 ## batches and peak_regions_in_memory.
@@ -328,8 +328,9 @@ static func compile(terrain: StrataTerrain3D, options: Dictionary = {}) -> Dicti
 		_discard_stage(stage)
 		return _error("Terrain stack changed while compiling; bake rejected")
 	if not directory.is_empty():
-		var swapped := _commit_stage(stage, directory)
+		var swapped := _commit_stage(stage, directory, grid)
 		if not swapped.ok: return swapped
+		data.region_files = swapped.region_files
 	var deprecated := PackedStringArray()
 	for key in ["material_ids", "material_weights"]:
 		if options.has(key): deprecated.append("%s is ignored: material maps are composed from the stack's editor_material_channels" % key)
@@ -426,22 +427,31 @@ static func _write_batch(stage: String, batch: Dictionary, xys: Array[Vector2i],
 		bytes += file.get_length() if file != null else 0
 	return {"ok": true, "files": jobs.size(), "bytes": bytes}
 
-## Replaces the region files of [param directory] with the staged ones and removes the staging
-## directory. Files of regions the grid no longer has go with the old ones.
-static func _commit_stage(stage: String, directory: String) -> Dictionary:
+## Publishes staged files under immutable generation names. Older generations may be named by
+## external resources or scenes we cannot enumerate; never overwrite or sweep them here.
+static func _commit_stage(stage: String, directory: String, grid: Vector2i) -> Dictionary:
 	var target := ProjectSettings.globalize_path(directory)
 	var source := ProjectSettings.globalize_path(stage)
 	var error := DirAccess.make_dir_recursive_absolute(target)
 	if error != OK:
 		_discard_stage(stage)
 		return _error("Could not create %s (%s)" % [directory, error_string(error)])
-	for file in DirAccess.get_files_at(target):
-		if file.begins_with("region_") and file.get_extension() == "res": DirAccess.remove_absolute(target.path_join(file))
+	var token := Crypto.new().generate_random_bytes(16).hex_encode()
+	var written := PackedStringArray()
 	for file in DirAccess.get_files_at(source):
-		error = DirAccess.rename_absolute(source.path_join(file), target.path_join(file))
-		if error != OK: return _error("Could not move %s into %s (%s); the region files are incomplete, bake again" % [file, directory, error_string(error)])
+		var suffix := ".lod.res" if file.ends_with(".lod.res") else ".res"
+		var path := target.path_join(file.trim_suffix(suffix) + ".b" + token + suffix)
+		error = ERR_ALREADY_EXISTS if FileAccess.file_exists(path) else DirAccess.rename_absolute(source.path_join(file), path)
+		if error != OK:
+			_remove_files(written)
+			_discard_stage(stage)
+			return _error("Could not publish %s (%s); previous generations kept" % [path, error_string(error)])
+		written.append(path)
 	DirAccess.remove_absolute(source)
-	return {"ok": true}
+	var files := {}
+	for y in range(grid.y):
+		for x in range(grid.x): files[Vector2i(x, y)] = "region_%d_%d.b%s" % [x, y, token]
+	return {"ok": true, "region_files": files}
 
 ## The region spec of a bake: height, material maps when the terrain maps materials, cell masks
 ## when requested, the macro map, retained channels with coverage, and one nav_<profile> map
@@ -494,7 +504,8 @@ static func bake(terrain: StrataTerrain3D, options: Dictionary = {}) -> Dictiona
 	var result := compile(terrain, options)
 	if not result.ok:
 		return result
-	terrain.publish_runtime_data(result.data, result.signature)
+	var published := terrain.publish_runtime_data(result.data, result.signature)
+	if not published.ok: return published
 	return result
 
 # Local runtime updates ---------------------------------------------------------
@@ -514,13 +525,15 @@ static func bake(terrain: StrataTerrain3D, options: Dictionary = {}) -> Dictiona
 ## includes every region whose maps sample within reach of an area: the area grown by
 ## (apron + 1) texels of the coarsest-scaled map (normals and cell masks read the apron). The
 ## coarse maps are re-stitched from the recomposed regions only (each writes the part a full bake
-## gives it). Directory data gets new, uniquely named region files and its manifest is published
-## last (one rename); on any failure the new files are removed and the previous bake (in memory
-## and on disk) stays. Refused, asking for a full bake, when there is no published bake, the bake
+## gives it). Directory data gets new immutable region files. When this resource owns the
+## storage manifest path, that manifest is published last (one rename); failure keeps the
+## previous publication. Other scene/external resources update in memory, mark the editor scene
+## unsaved and report manifest_saved=false. Prior region files are retained for all saved
+## references and queued readers. Refused, asking for a full bake, when there is no published bake, the bake
 ## predates recipes or used precompiled heights or explicit cell masks, or the terrain's current
 ## spec (bounds, spacing, regions, maps, material channels, macro) differs from the bake's.
 ## Emits StrataTerrain3D.runtime_regions_updated. Returns {ok, message, report} where report has
-## regions, region_count, total_regions, files_written, compose_ms, write_ms, total_ms, stale.
+## regions, region_count, total_regions, files_written, manifest_saved, compose_ms, write_ms, total_ms, stale.
 static func update_regions(terrain: StrataTerrain3D, areas: Array, options: Dictionary = {}) -> Dictionary:
 	var started := Time.get_ticks_usec()
 	if not is_instance_valid(terrain) or not terrain.is_inside_tree() or not terrain.is_transform_valid():
@@ -613,7 +626,7 @@ static func update_regions(terrain: StrataTerrain3D, areas: Array, options: Dict
 	var write_started := Time.get_ticks_usec()
 	if data.regions.is_empty():
 		if data.region_directory.is_empty(): return _error("The bake has neither embedded regions nor a region directory")
-		var token := Crypto.new().generate_random_bytes(4).hex_encode()
+		var token := Crypto.new().generate_random_bytes(16).hex_encode()
 		for xy in xys:
 			var stem := "region_%d_%d.u%d.%s" % [xy.x, xy.y, update.bake_revision, token]
 			var region: StrataRegionData = fresh[xy]
@@ -653,7 +666,7 @@ static func update_regions(terrain: StrataTerrain3D, areas: Array, options: Dict
 		for xy in xys:
 			previous.regions[xy] = data.regions[xy]
 			previous.scanned[xy] = data._scanned_extrema.get(xy, data.region_extremum(xy))
-	var retired := data.apply_local_update(update)
+	data.apply_local_update(update)
 	if saves_manifest and not data.regions.is_empty():
 		# Embedded regions live inside the manifest file: it is saved whole (one rename) and the
 		# in-memory publication is reverted when that fails.
@@ -662,7 +675,10 @@ static func update_regions(terrain: StrataTerrain3D, areas: Array, options: Dict
 			data.apply_local_update(previous)
 			return _error("Could not publish the runtime manifest (%s); the previous bake is kept" % embedded_saved.message)
 	if saves_manifest: data.take_over_path(manifest_path)
-	if not data.region_directory.is_empty(): _sweep_region_files(data, retired)
+	# A resource or scene saved elsewhere can still name any older generation. Retain all
+	# published files, including files with queued/running threaded reads.
+	report["manifest_saved"] = saves_manifest
+	if not saves_manifest: StrataStorage._mark_scene_unsaved(terrain)
 	var notify_started := Time.get_ticks_usec()
 	terrain.runtime_regions_published(xys, areas, not coarse_bytes.is_empty(), options.get("claim_layers", []))
 	report.followers_ms = (Time.get_ticks_usec() - notify_started) / 1000.0
@@ -729,19 +745,6 @@ static func _blit_owned_coarse(spec: Dictionary, image: Image, region: StrataReg
 static func _remove_files(paths: PackedStringArray) -> void:
 	for path in paths:
 		if FileAccess.file_exists(path): DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-
-## Deletes region files of [param data]'s directory no region refers to any more ([param retired]
-## first, then any other unreferenced region_ file such as one left by an interrupted update).
-## A file still being read (a stale threaded load) may refuse; it is swept by a later update or
-## replaced by the next full bake.
-static func _sweep_region_files(data: StrataRuntimeData, retired: PackedStringArray) -> void:
-	var referenced := data.referenced_region_files()
-	var folder := ProjectSettings.globalize_path(data.region_directory)
-	for path in retired:
-		if not referenced.has(path.get_file()) and FileAccess.file_exists(path): DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
-	for file in DirAccess.get_files_at(folder):
-		if file.begins_with("region_") and file.get_extension() == "res" and not referenced.has(file) and not data._stale_loads.has(data.region_directory.path_join(file)):
-			DirAccess.remove_absolute(folder.path_join(file))
 
 static func _check_compiled(terrain: StrataTerrain3D, compiled: Dictionary, resolution: Vector2i) -> Dictionary:
 	if not compiled.get("ok", false):

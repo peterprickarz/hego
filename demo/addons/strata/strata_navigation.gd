@@ -128,7 +128,8 @@ func _on_terrain_regions(regions: Array, _areas: Array, _coarse_changed: bool) -
 	if not refreshed.get("ok", false): push_warning("StrataNavigation: updated regions could not be rebaked: " + String(refreshed.get("message", "")))
 
 ## A local update replaced [param regions] of [member data] in place: only the resident tiles
-## whose cells (with a one-cell margin) lie in those regions are rebaked; others stay. Tracked
+## whose padded bake source reaches those regions are rebaked; others stay. Empty tiles in
+## a requested bulk area are included, so removed holes can create navigation. Tracked
 ## navigation releases those tiles and lets the next tracking step bake them again (results of
 ## their bakes in flight are discarded). Otherwise they are rebaked like bake_region and
 ## replaced when every result arrived, keeping the rest; a bulk bake already in flight finishes
@@ -136,8 +137,10 @@ func _on_terrain_regions(regions: Array, _areas: Array, _coarse_changed: bool) -
 func refresh_runtime_regions(regions: Array) -> Dictionary:
 	if data == null or not data.is_resident(): return {"ok": true, "rebaking": 0}
 	var started := Time.get_ticks_usec()
+	var params := _bake_params()
+	if not params.ok: return params
 	var touched := func(key: Vector2i) -> bool:
-		var cells := get_tile_cells(key).grow(1)
+		var cells := get_tile_cells(key).grow(int(params.pad))
 		for xy: Vector2i in regions:
 			if cells.intersects(Rect2i(xy * data.cells, Vector2i.ONE * (data.cells + 1))): return true
 		return false
@@ -146,7 +149,10 @@ func refresh_runtime_regions(regions: Array) -> Dictionary:
 	for key in _track_empty.keys():
 		if touched.call(key): _track_empty.erase(key)
 	var affected: Array[Vector2i] = []
-	for key in _tiles:
+	var candidates := _tiles.duplicate()
+	if not _has_track_sources():
+		for key in _bulk_keys: candidates[key] = true
+	for key in candidates:
 		if touched.call(key): affected.append(key)
 	_stats.region_refreshes = int(_stats.get("region_refreshes", 0)) + 1
 	_stats.last_refresh_tiles = affected.size()
@@ -158,8 +164,6 @@ func refresh_runtime_regions(regions: Array) -> Dictionary:
 		_deferred_regions.append_array(regions)
 		return {"ok": true, "rebaking": 0, "deferred": true}
 	if affected.is_empty(): return {"ok": true, "rebaking": 0}
-	var params := _bake_params()
-	if not params.ok: return params
 	var jobs: Array = []
 	var faces := 0
 	for key in affected:
@@ -175,7 +179,7 @@ func refresh_runtime_regions(regions: Array) -> Dictionary:
 	# Tiles whose cells no longer produce faces are dropped by _finish (their key is not baked).
 	for key in affected:
 		if not jobs.any(func(job: Dictionary) -> bool: return job.key == key): keep.erase(key)
-	_pending = {"generation": generation, "keys": keep, "baked": {}, "remaining": jobs.size(), "started": Time.get_ticks_usec(), "faces": faces, "agent": params.agent, "config": params.config, "replace_all": false}
+	_pending = {"generation": generation, "keys": keep, "requested": _bulk_keys.duplicate(), "baked": {}, "remaining": jobs.size(), "started": Time.get_ticks_usec(), "faces": faces, "agent": params.agent, "config": params.config, "replace_all": false}
 	_stats.bakes += 1
 	if jobs.is_empty():
 		_finish(generation)
@@ -260,6 +264,8 @@ func _auto_bake() -> void:
 		_tracked = {}
 
 var _tiles: Dictionary = {}
+# The last bulk area includes requested tiles that had no faces or no baked polygons.
+var _bulk_keys: Dictionary = {}
 ## Bake settings of the published tiles (see _bake_config()).
 var _tiles_config: Dictionary = {}
 var _generation := 0
@@ -667,6 +673,7 @@ func _finish(generation: int) -> Dictionary:
 		region.navigation_mesh = mesh
 		add_child(region)
 		_tiles[key] = region
+	_bulk_keys = state.get("requested", state.keys).duplicate()
 	_tiles_config = state.config
 	_stats.tiles_baked += state.baked.size()
 	_stats.last_bake_ms = (Time.get_ticks_usec() - state.started) / 1000.0
@@ -755,6 +762,7 @@ func clear() -> void:
 		if is_instance_valid(region):
 			region.free()
 	_tiles.clear()
+	_bulk_keys.clear()
 	_tiles_config = {}
 	if cancelled >= 0:
 		bake_finished.emit({"ok": false, "pending": false, "generation": cancelled, "message": "Navigation bake cleared before publication"})
@@ -867,10 +875,12 @@ func _plan(local_rect: Rect2, keep_existing: bool) -> Dictionary:
 	if keep_existing:
 		for key in _tiles:
 			total[key] = true
+		for key in _bulk_keys:
+			total[key] = true
 	if total.size() > max_tiles:
 		return _error("Area needs %d navigation tiles, above max_tiles %d" % [total.size(), max_tiles])
 	# Kept tiles baked with other settings are rebaked with this request.
-	var replace_all := keep_existing and not _tiles.is_empty() and _tiles_config != config
+	var replace_all := keep_existing and not total.is_empty() and _tiles_config != config
 	if replace_all:
 		keys = total
 	var jobs: Array = []
@@ -884,6 +894,8 @@ func _plan(local_rect: Rect2, keep_existing: bool) -> Dictionary:
 	var keep_keys := keys.duplicate()
 	if keep_existing:
 		for key in _tiles:
+			keep_keys[key] = true
+		for key in _bulk_keys:
 			keep_keys[key] = true
 	return {"ok": true, "jobs": jobs, "keys": keep_keys, "faces": faces_total, "config": config, "replace_all": replace_all, "agent": params.agent}
 

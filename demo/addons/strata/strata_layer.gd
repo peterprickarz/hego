@@ -83,6 +83,9 @@ var source_tokens: Array[Dictionary] = []
 ## Contributions by key ([StrataContribution]). Written by [StrataContributions] only. With a
 ## terrain storage directory they live in files there and are not saved in the scene.
 @export var contributions: Dictionary = {}
+## A rejected disk set must not be replaced by automatic saves or contribution commits.
+## Repair storage and call StrataStorage.reload_contributions to clear this guard.
+var contribution_load_error := ""
 @export_group("")
 @export var procedural_revision := 0
 @export var procedural_stale := true
