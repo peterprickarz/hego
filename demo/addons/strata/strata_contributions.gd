@@ -49,7 +49,13 @@ const RULES := {"min": StrataLayerData.MERGE_MIN, "max": StrataLayerData.MERGE_M
 
 static var _generations: Dictionary = {}
 static var _tickets: Dictionary = {}
+## Read sets per contribution layer owner key and contributor: [code]_reads[/code] holds those of
+## committed contributions (the last good ones), [code]_pending[/code] those of cooks in flight
+## ([code]{generation, reads}[/code]). The procedural dependency graph sees their union, so
+## cycle detection covers cooks in flight too, while a rejected cook never replaces the
+## committed read set of its contributor.
 static var _reads: Dictionary = {}
+static var _pending: Dictionary = {}
 static var _next_ticket := 1
 
 
@@ -128,10 +134,53 @@ static func _generation_key(layer: StrataLayer, key: String) -> String:
 ## Whether contribution [param key] of [param layer] was cooked by a live node other than
 ## [param host] (a duplicated host still carrying the original's identity).
 static func _claimed_by_other(layer: StrataLayer, key: String, host: Node) -> bool:
-	var existing: StrataContribution = layer.contributions.get(key)
-	if existing == null or existing.producer_path.is_empty(): return false
-	var recorded := layer.get_node_or_null(existing.producer_path)
-	return recorded != null and recorded != host
+	var recorded := producer_of(layer, layer.contributions.get(key))
+	return recorded != null and recorded != host and recorded.is_inside_tree()
+
+
+## The node that cooked [param contribution] of [param layer], or null: the node that cooked it
+## in this session (found by instance, so renaming or moving it keeps it), else the node at its
+## recorded [member StrataContribution.producer_path].
+static func producer_of(layer: StrataLayer, contribution: StrataContribution) -> Node:
+	if contribution == null: return null
+	if contribution.producer_instance != 0:
+		var node := instance_from_id(contribution.producer_instance) as Node
+		if is_instance_valid(node): return node
+	if contribution.producer_path.is_empty() or not is_instance_valid(layer) or not layer.is_inside_tree(): return null
+	return layer.get_node_or_null(contribution.producer_path)
+
+
+## Records [param node] as the producer of [param contribution] for this session (for example the
+## one live node carrying its contributor identity after loading).
+static func bind_producer(contribution: StrataContribution, node: Node) -> void:
+	if contribution != null and is_instance_valid(node): contribution.producer_instance = node.get_instance_id()
+
+
+static func _owner_key(layer: StrataLayer) -> String:
+	return "contributions/%d" % layer.get_instance_id()
+
+
+## The read set the dependency graph sees for a contribution layer: every committed
+## contributor's reads and every in-flight cook's.
+static func _union(committed: Dictionary, pending: Dictionary) -> Array:
+	var union: Array = []
+	for reads in committed.values(): union.append_array(reads)
+	for entry in pending.values(): union.append_array(entry.reads)
+	return union
+
+
+static func _publish_reads(owner_key: String) -> void:
+	StrataProcedural._reads[owner_key] = _union(_reads.get(owner_key, {}), _pending.get(owner_key, {}))
+
+
+## Drops the in-flight read set of contributor [param key] of [param layer] while it is still
+## generation [param generation]'s, so the committed read set stands alone again.
+static func _drop_pending(layer: StrataLayer, key: String, generation: int) -> void:
+	var owner_key := _owner_key(layer)
+	var pending: Dictionary = _pending.get(owner_key, {})
+	if pending.has(key) and int(pending[key].generation) == generation:
+		pending.erase(key)
+		_publish_reads(owner_key)
 
 
 ## Prepares one contribution by [param host] under contributor [param key] to every layer of
@@ -170,37 +219,39 @@ static func begin(host: Node, key: String, targets: Array, inputs: Array, contex
 			if is_instance_valid(read) and target_instances.has(read.get_instance_id()): return _error("Contribution feedback: a target layer occurs in its own input read set")
 			read_layers.append(dependency.ref)
 	# Register the read set in the procedural dependency graph: the contribution layer is owned
-	# by its contributor set, which reads the union of the contributors' inputs.
+	# by its contributor set, which reads the union of the contributors' inputs. This cook's reads
+	# are in flight until it commits: they take part in cycle detection now (together with every
+	# other cook in flight) and replace the contributor's committed reads only when it commits.
 	var proposed_owners: Dictionary = StrataProcedural._owners.duplicate()
 	var proposed_reads: Dictionary = StrataProcedural._reads.duplicate()
-	var proposed_contributors: Dictionary = _reads.duplicate(true)
 	for identity in declared:
 		var layer: StrataLayer = declared[identity].ref.get_ref()
-		var owner_key := "contributions/%d" % layer.get_instance_id()
+		var owner_key := _owner_key(layer)
 		proposed_owners[layer.get_instance_id()] = {"host": weakref(layer), "key": owner_key}
-		var contributors: Dictionary = proposed_contributors.get(owner_key, {})
-		contributors[key] = read_layers
-		proposed_contributors[owner_key] = contributors
-		var union: Array = []
-		for reads in contributors.values(): union.append_array(reads)
-		proposed_reads[owner_key] = union
+		var pending: Dictionary = (_pending.get(owner_key, {}) as Dictionary).duplicate()
+		pending[key] = {"generation": 0, "reads": read_layers}
+		proposed_reads[owner_key] = _union(_reads.get(owner_key, {}), pending)
 	for identity in declared:
 		var layer: StrataLayer = declared[identity].ref.get_ref()
-		if StrataProcedural._cycle("contributions/%d" % layer.get_instance_id(), proposed_owners, proposed_reads, [], {}): return _error("Terrain producer dependency cycle through a contribution layer")
+		if StrataProcedural._cycle(_owner_key(layer), proposed_owners, proposed_reads, [], {}): return _error("Terrain producer dependency cycle through a contribution layer")
 	StrataProcedural._owners = proposed_owners
-	StrataProcedural._reads = proposed_reads
-	_reads = proposed_contributors
 	var generations := {}
 	for identity in declared:
 		var layer: StrataLayer = declared[identity].ref.get_ref()
 		var generation_key := _generation_key(layer, key)
 		_generations[generation_key] = int(_generations.get(generation_key, 0)) + 1
 		generations[identity] = _generations[generation_key]
+		# A newer cook of the same contributor makes an older one stale, so its reads replace the
+		# older cook's in-flight reads.
+		var owner_key := _owner_key(layer)
+		if not _pending.has(owner_key): _pending[owner_key] = {}
+		_pending[owner_key][key] = {"generation": _generations[generation_key], "reads": read_layers}
+		_publish_reads(owner_key)
 		var existing: StrataContribution = layer.contributions.get(key)
 		if existing != null: existing.status = "Cooking generation %d; previous contribution retained" % _generations[generation_key]
 	var id := _next_ticket
 	_next_ticket += 1
-	_tickets[id] = {"host": weakref(host), "key": key, "targets": declared, "generations": generations, "inputs": tokens, "context": context.duplicate(true)}
+	_tickets[id] = {"host": weakref(host), "key": key, "targets": declared, "generations": generations, "inputs": tokens, "reads": read_layers, "context": context.duplicate(true)}
 	return {"ok": true, "message": "Contribution prepared", "id": id, "key": key, "target_ids": PackedStringArray(declared.keys())}
 
 
@@ -227,6 +278,8 @@ static func reject(ticket: Dictionary, message: String) -> Dictionary:
 		for identity in state.targets:
 			var layer: StrataLayer = state.targets[identity].ref.get_ref()
 			if not is_instance_valid(layer): continue
+			# The rejected cook's reads leave the graph; the committed contribution's stay.
+			_drop_pending(layer, state.key, int(state.generations[identity]))
 			# A newer cook of the same contributor owns the status now.
 			if int(_generations.get(_generation_key(layer, state.key), 0)) != int(state.generations[identity]): continue
 			var existing: StrataContribution = layer.contributions.get(state.key)
@@ -311,6 +364,7 @@ static func commit(ticket: Dictionary, results: Array) -> Dictionary:
 			var previous: StrataContribution = layer.contributions.get(state.key)
 			contribution.revision = (previous.revision if previous != null else 0) + 1
 			contribution.producer_path = layer.get_path_to(host)
+			contribution.producer_instance = host.get_instance_id()
 			contribution.producer_signature = state.context.get("signature", {}).duplicate(true)
 			contribution.source_tokens.assign(state.inputs)
 		prepared[identity] = contribution
@@ -322,6 +376,16 @@ static func commit(ticket: Dictionary, results: Array) -> Dictionary:
 		changes.append({"layer": state.targets[identity].ref.get_ref(), "contribution": prepared[identity]})
 	var applied := _apply(state.key, changes, "Committed contribution %s" % state.key)
 	_tickets.erase(ticket.id)
+	for identity in state.targets:
+		var layer: StrataLayer = state.targets[identity].ref.get_ref()
+		_drop_pending(layer, state.key, int(state.generations[identity]))
+		if applied.ok:
+			# The committed contribution reads this cook's inputs now (nothing once it is removed).
+			var owner_key := _owner_key(layer)
+			if not _reads.has(owner_key): _reads[owner_key] = {}
+			if layer.contributions.has(state.key): _reads[owner_key][state.key] = state.reads
+			else: (_reads[owner_key] as Dictionary).erase(state.key)
+			_publish_reads(owner_key)
 	if not applied.ok:
 		for identity in state.targets:
 			var layer: StrataLayer = state.targets[identity].ref.get_ref()
@@ -340,19 +404,20 @@ static func remove(layer: StrataLayer, key: String) -> Dictionary:
 	if not is_instance_valid(layer) or not layer.is_contribution_layer(): return _error("Not a contribution layer")
 	var generation_key := _generation_key(layer, key)
 	_generations[generation_key] = int(_generations.get(generation_key, 0)) + 1
-	var owner_key := "contributions/%d" % layer.get_instance_id()
-	if _reads.has(owner_key):
-		(_reads[owner_key] as Dictionary).erase(key)
-		var union: Array = []
-		for reads in (_reads[owner_key] as Dictionary).values(): union.append_array(reads)
-		StrataProcedural._reads[owner_key] = union
+	var owner_key := _owner_key(layer)
+	if _reads.has(owner_key): (_reads[owner_key] as Dictionary).erase(key)
+	if _pending.has(owner_key): (_pending[owner_key] as Dictionary).erase(key)
+	_publish_reads(owner_key)
 	if not layer.contributions.has(key): return {"ok": true, "message": "No contribution %s" % key, "changed": {}}
 	return _apply(key, [{"layer": layer, "contribution": null}], "Removed contribution %s" % key)
 
 
 ## Recombines the changed tiles of every layer in [param changes]
 ## ([code]{layer, contribution}[/code], null to remove [param key]) and publishes them, or
-## restores every merged tile already changed and fails.
+## changes nothing and fails. Every touched tile of every layer and channel is merged into a
+## scratch resource first and every publication is checked; only then are the prepared tiles
+## moved into the live merged fields, so a failure never leaves a live field that differs from
+## what the (unchanged) contribution set merges to.
 static func _apply(key: String, changes: Array, verb: String) -> Dictionary:
 	# Plan: per layer and channel, the tiles the old or new contribution covers.
 	var plans: Array = []
@@ -374,40 +439,45 @@ static func _apply(key: String, changes: Array, verb: String) -> Dictionary:
 				var owned := source.data.get_owned_rect(StringName(name))
 				bounds = owned if not bounds.has_area() else bounds.merge(owned)
 		plans.append({"layer": layer, "before": layer.contributions, "after": after, "channels": channels, "bounds": bounds})
-	# Worker tasks of the editor preview read the live merged data; finish them first.
-	var previews := {}
-	for plan in plans:
-		var terrain := (plan.layer as StrataLayer).get_parent() as StrataTerrain3D
-		if terrain != null and not previews.has(terrain) and is_instance_valid(terrain.editor_preview_bridge) and terrain.editor_preview_bridge.has_method("refresh_areas"):
-			previews[terrain] = terrain.editor_preview_bridge.can_patch_region()
-	var done: Array = []
-	var failure := ""
+	# Prepare: merge the touched tiles into scratch resources (bounded by the touched tiles; no
+	# live data changes) and check that every live field can take them.
+	var takes: Array = []
 	for plan in plans:
 		var layer: StrataLayer = plan.layer
 		plan["fields"] = layer.procedural_fields.duplicate()
 		plan["changed"] = {}
 		for name in plan.channels:
 			var rule := rule_of(layer, name)
-			if not rule.ok:
-				failure = String(rule.message)
-				break
+			if not rule.ok: return _error(String(rule.message))
 			var field: StrataFieldData = plan.fields.get(name)
 			if field == null:
 				field = _new_field(layer, name)
 				plan.fields[name] = field
 			var tiles: Array = (plan.channels[name] as Dictionary).keys()
-			var merged := _merge(field, name, plan.after, tiles, int(rule.merge))
-			if not merged.ok:
-				failure = "Channel %s: %s" % [name, merged.message]
-				break
-			done.append({"field": field, "channel": name, "before": plan.before, "tiles": tiles, "merge": int(rule.merge)})
-			if not (merged.changed as Array).is_empty(): plan.changed[name] = merged.changed
-		if not failure.is_empty(): break
-	if not failure.is_empty():
-		# The merged result is a pure function of the contributions: merging the same tiles from
-		# the previous set restores them byte for byte.
-		for entry in done: _merge(entry.field, entry.channel, entry.before, entry.tiles, entry.merge)
-		return _error(failure)
+			var scratch := StrataLayerData.new()
+			if not scratch.set_channel_format(StringName(name), field.data.get_channel_format(StringName(name))): return _error("Channel %s: unsupported merged format" % name)
+			var merged := _merge(scratch, name, plan.after, tiles, int(rule.merge))
+			if not merged.ok: return _error("Channel %s: %s" % [name, merged.message])
+			var fits: Dictionary = field.data.take_tiles(StringName(name), scratch, tiles, false)
+			if not fits.ok: return _error("Channel %s: %s" % [name, fits.message])
+			takes.append({"plan": plan, "field": field, "channel": name, "scratch": scratch, "tiles": tiles})
+	# Worker tasks of the editor preview read the live merged data; finish them first.
+	var previews := {}
+	for plan in plans:
+		var terrain := (plan.layer as StrataLayer).get_parent() as StrataTerrain3D
+		if terrain != null and not previews.has(terrain) and is_instance_valid(terrain.editor_preview_bridge) and terrain.editor_preview_bridge.has_method("refresh_areas"):
+			previews[terrain] = terrain.editor_preview_bridge.can_patch_region()
+	# Publish: everything was checked above and nothing in between changes these resources.
+	for take in takes:
+		var taken: Dictionary = (take.field as StrataFieldData).data.take_tiles(StringName(take.channel), take.scratch, take.tiles)
+		if not taken.ok:
+			# Unreachable unless the checks above are incomplete. Live fields may hold part of the
+			# new merge now: rebuild every target from its unchanged contribution set and fail.
+			var message := "Channel %s: %s after validation" % [take.channel, taken.message]
+			push_error("Strata: contribution publication failed: " + message)
+			for plan in plans: _restore(plan.layer, message)
+			return _error(message)
+		if not (taken.changed as Array).is_empty(): take.plan.changed[take.channel] = taken.changed
 	var changed := {}
 	var notifications: Array = []
 	for plan in plans:
@@ -435,10 +505,16 @@ static func _apply(key: String, changes: Array, verb: String) -> Dictionary:
 		_refresh_status(layer, "%s; %d contributions, %d channels" % [verb, plan.after.size(), fields.size()])
 		changed[layer.layer_id] = plan.changed
 	for field in notifications: (field as StrataFieldData).emit_changed()
+	# One preview update per terrain: the editor preview patches what all of its layers changed
+	# at once (one update per layer would record the second layer's change as already composed).
+	var notices := {}
 	for plan in plans:
 		var layer: StrataLayer = plan.layer
 		layer._data_changed()
-		_notify_preview(layer, plan.changed, plan.bounds, previews)
+		_collect_preview_areas(layer, plan.changed, plan.bounds, previews, notices)
+	for terrain: StrataTerrain3D in notices:
+		var bridge: Node = terrain.editor_preview_bridge
+		if is_instance_valid(bridge): bridge.refresh_areas(notices[terrain].areas, PackedStringArray((notices[terrain].channels as Dictionary).keys()), bool(previews[terrain]))
 	var unsaved: PackedStringArray = []
 	for plan in plans:
 		var layer: StrataLayer = plan.layer
@@ -453,18 +529,33 @@ static func _apply(key: String, changes: Array, verb: String) -> Dictionary:
 	return {"ok": true, "message": message, "changed": changed}
 
 
-static func _merge(field: StrataFieldData, channel: String, contributions: Dictionary, tiles: Array, rule: int) -> Dictionary:
+## Rebuilds the merged result of [param layer] from its contribution set after a publication
+## failed part way; without a consistent result the layer keeps none and says why.
+static func _restore(layer: StrataLayer, message: String) -> void:
+	var rebuilt := rebuild(layer)
+	if not rebuilt.ok:
+		layer.procedural_fields = {}
+		layer.composition_modes = {}
+	layer.procedural_revision += 1
+	layer.procedural_stale = true
+	layer.procedural_status = "Contribution publication failed (%s); %s" % [message, "merged result rebuilt from the previous contributions" if rebuilt.ok else "no merged result: " + String(rebuilt.message)]
+	layer._data_changed()
+
+
+## Merges [param tiles] of [param channel] from [param contributions] into [param target].
+static func _merge(target: StrataLayerData, channel: String, contributions: Dictionary, tiles: Array, rule: int) -> Dictionary:
 	var sources: Array = []
 	var offsets := PackedFloat64Array()
 	for contribution in ordered(contributions):
 		if contribution.get_channel_names().has(channel):
 			sources.append(contribution.data)
 			offsets.append(contribution.datum(StringName(channel)))
-	return field.data.merge_tiles(StringName(channel), sources, offsets, rule, tiles)
+	return target.merge_tiles(StringName(channel), sources, offsets, rule, tiles)
 
 
 ## A merged field's resolution: the lattice up to the end of its last owned tile (tile
-## granular, so it costs no sample scan; samples past the owned ones are unowned).
+## granular, so it costs no sample scan; samples past the owned ones are unowned). Raw
+## snapshots of a contribution layer read only the owned rectangle, not this extent.
 static func _resolution(field: StrataFieldData, channel: String) -> Vector2i:
 	var end := Vector2i.ONE
 	for tile: Vector2i in field.data.get_owned_tiles(StringName(channel)):
@@ -484,26 +575,26 @@ static func _new_field(layer: StrataLayer, channel: String) -> StrataFieldData:
 	return field
 
 
-## Tells the terrain's editor preview which tiles changed in which channels: one area per
-## changed tile, clipped to [param bounds] (the index rectangle the old and new contribution
-## own, so a small contribution never reports its whole tile).
-static func _notify_preview(layer: StrataLayer, changed: Dictionary, bounds: Rect2i, previews: Dictionary) -> void:
+## Adds what [param layer] changed to its terrain's pending preview notice in [param notices]
+## ([code]{terrain: {areas, channels}}[/code]): one area per changed tile, clipped to
+## [param bounds] (the index rectangle the old and new contribution own, so a small
+## contribution never reports its whole tile), and the changed channels.
+static func _collect_preview_areas(layer: StrataLayer, changed: Dictionary, bounds: Rect2i, previews: Dictionary, notices: Dictionary) -> void:
 	var terrain := layer.get_parent() as StrataTerrain3D
 	if terrain == null or not previews.has(terrain) or changed.is_empty(): return
-	var bridge: Node = terrain.editor_preview_bridge
-	if not is_instance_valid(bridge): return
+	if not notices.has(terrain): notices[terrain] = {"areas": [] as Array[Rect2], "channels": {}}
+	var notice: Dictionary = notices[terrain]
 	var spacing := layer.contribution_spacing
 	var owned := Rect2(layer.contribution_origin + Vector2(bounds.position) * spacing, Vector2(bounds.size - Vector2i.ONE) * spacing).grow(spacing)
-	var areas: Array[Rect2] = []
 	var seen := {}
 	for name in changed:
+		notice.channels[name] = true
 		for tile: Vector2i in changed[name]:
 			if seen.has(tile): continue
 			seen[tile] = true
 			var area := tile_area(layer, tile)
 			if bounds.has_area(): area = area.intersection(owned)
-			if area.has_area(): areas.append(area)
-	bridge.refresh_areas(areas, PackedStringArray(changed.keys()), bool(previews[terrain]))
+			if area.has_area(): (notice.areas as Array).append(area)
 
 
 static func _refresh_status(layer: StrataLayer, message: String) -> void:
@@ -540,7 +631,7 @@ static func rebuild(layer: StrataLayer) -> Dictionary:
 	var modes := {}
 	for name in channels:
 		var field := _new_field(layer, name)
-		var merged := _merge(field, name, layer.contributions, (channels[name] as Dictionary).keys(), int(rule_of(layer, name).merge))
+		var merged := _merge(field.data, name, layer.contributions, (channels[name] as Dictionary).keys(), int(rule_of(layer, name).merge))
 		if not merged.ok: return _error("Channel %s: %s" % [name, merged.message])
 		if not field.data.get_channel_names().has(name): continue
 		field.resolution = _resolution(field, name)

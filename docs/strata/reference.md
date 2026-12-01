@@ -66,7 +66,7 @@ want to recook one of them without recooking, or re-publishing, the others.
 | Property | Meaning |
 | --- | --- |
 | `contribution_spacing` | metres between lattice samples; 0 makes an ordinary procedural layer |
-| `contribution_origin` | terrain-local X/Z of lattice index (0, 0); contributions must not start before it |
+| `contribution_origin` | terrain-local X/Z of lattice index (0, 0); contributions must not start before it, so set it to the terrain's lower corner (`base_bounds.position`) |
 | `contribution_rules` | `{channel: {"merge": rule, "composition": "replace" or "add"}}`; a channel without a rule is refused |
 | `contributions` | the contributions by contributor key (`StrataContribution`), written only by `StrataContributions` |
 
@@ -92,22 +92,35 @@ terrain it covered exactly, and tiles no contribution touched keep their bytes. 
 result (an explicit-empty marker, or volumes that own no sample) or
 `StrataContributions.remove(layer, key)` removes a contribution.
 
+A commit is all or nothing across its target layers: the touched tiles of every target and
+channel are first merged into scratch tiles and every target is checked
+(`StrataLayerData.take_tiles` with `apply` false), and only then are the prepared tiles moved
+into the layers. A merge that fails on one target (an overflowing `sum`, the tile budget)
+therefore changes no target, and a layer's merged result always equals the merge of its
+registered contributions.
+
 Each contribution is checked like a complete cook: a stale input snapshot, a newer cook by the
 same contributor, a target that is also an input, a changed lattice or rule set, or an
 invalid volume rejects it, and the previous contribution and merged result stay. Cooks by
-other contributors do not make it stale. A contribution layer cannot be the target of an
+other contributors do not make it stale. For cycle detection a contribution layer reads what
+its committed contributions read plus what its cooks in flight read; a rejected or stale cook
+drops its own reads, and the contributor's last committed reads stay. A contribution layer cannot be the target of an
 ordinary (complete-field) publication, and a cook cannot target both kinds of layer. The
 layer is stale while any contribution is; contributions loaded from disk are stale until
 their producers cook again.
 
 The editor preview is told which tiles changed, in which channels
-(`StrataEditorPreview.refresh_areas`), and recomposes only those parts of the regions, far
-levels and coarse maps; untouched regions keep their cache. The runtime bake is not updated
+(`StrataEditorPreview.refresh_areas`, once per terrain for a commit to several of its layers),
+and recomposes only those parts of the regions, far levels and coarse maps; untouched regions
+keep their cache. The runtime bake is not updated
 incrementally: a contribution marks the published bake stale and the next bake is a full one.
 
 `StrataContributions.begin(host, key, layers, inputs, context)` and `commit(ticket, results)`
 are the scripting API (the results have the shape `StrataProcedural.commit_fields` takes);
 HEGo publishes through them automatically, see [Strata and Houdini](houdini.md#shared-contribution-layers).
+A `raw` snapshot of a contribution layer covers just the rectangle its contributions own, at
+its lattice position, so a small contribution far from `contribution_origin` stays a small
+input.
 
 ## Layer and terrain state
 
@@ -655,12 +668,15 @@ With a `storage_directory`, a terrain keeps
 [one file per layer, per cooked channel, for the bake and for the material controls](index.md#where-the-data-lives).
 All are binary `.res` resources, written through a temporary `<name>~.res` file.
 
-A contribution layer stores no merged channel. `<layer>/contributions/` holds one
+A contribution layer stores no merged channel. `contributions/<layer_id>/` holds one
 `StrataContribution` file per contributor (named after its key plus a hash of it) and
-`manifest.json` (format version, lattice, rules, and each contributor's file and revision).
+`manifest.json` (format version, layer identity, lattice, rules, and each contributor's file
+and revision). The directory is named after the layer's persistent `layer_id`, not its node
+name, because the contributions are not saved in the scene: renaming the layer keeps them,
+and two layers whose names map to one file name never share or delete each other's files.
 A commit writes only the changed contributor's file, then the manifest; a contributor's file
 is deleted only after a manifest without it was written. A failed write keeps the previous
-files. On load the manifest must match the layer's lattice and rules, every listed file must
+files. On load the manifest must name the layer's identity and match its lattice and rules, every listed file must
 load, and the merged result is rebuilt from them; otherwise the layer loads no contributions
 and says why.
 
@@ -679,7 +695,7 @@ and says why.
 | Heightfield exchanged with Houdini | 128 Mi samples per volume (`StrataProcedural.MAX_TRANSPORT_FIELD_SAMPLES`; an 8193² lattice at 0.5 m is 67 M). One native dense call takes at most 20 Mi (`MAX_FIELD_SAMPLES`), so larger snapshots and results are composed, validated and imported in row bands (`StrataProcedural.row_bands`) |
 | One input row | 64 Mi samples including companions; `terrain_max_samples` raises it to 512 Mi |
 | One cook's result | 512 Mi samples including ownership companions |
-| Contribution layer merge | 512 MiB of retained tiles per merged layer resource, including the tiles a merge builds before storing them |
+| Contribution layer merge | 512 MiB of retained tiles per merged layer resource, checked before a commit publishes anything |
 | One Houdini exchange | 512 Mi samples and 64 volumes in total (the island's 1 m material pass moves 18 volumes of 4097² in and 8 out) |
 
 Volumes from Houdini must be dense, scalar, single-slice heightfields with finite values on

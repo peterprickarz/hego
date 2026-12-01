@@ -8,8 +8,8 @@ extends RefCounted
 ## [codeblock]
 ## <directory>/<layer>.res             a manual layer's samples (StrataLayerData)
 ## <directory>/<layer>/<channel>.res   one cooked channel of a procedural layer (StrataFieldData)
-## <directory>/<layer>/contributions/manifest.json      a contribution layer's contributor set
-## <directory>/<layer>/contributions/<key>_<hash>.res   one contributor's StrataContribution
+## <directory>/contributions/<layer_id>/manifest.json      a contribution layer's contributor set
+## <directory>/contributions/<layer_id>/<key>_<hash>.res   one contributor's StrataContribution
 ## <directory>/runtime_data.res        the published bake's manifest (StrataRuntimeData)
 ## <directory>/regions/region_<i>_<j>.res      one StrataRegionData per region of the bake (all levels)
 ## <directory>/regions/region_<i>_<j>.lod.res  the same region from the manifest's lod_level up (see
@@ -332,8 +332,12 @@ static func load_runtime_data(terrain: StrataTerrain3D) -> StrataRuntimeData:
 # Contribution layers
 # ─────────────────────────────────────────────
 
+## A contribution layer's directory, named by its persistent identity
+## ([member StrataLayer.layer_id]) rather than its node name: its contributions are not saved in
+## the scene, so renaming the layer must not lose them, and layers whose names map to one file
+## name must not share (and delete) each other's contributor files.
 static func contributions_directory(terrain: StrataTerrain3D, layer: StrataLayer) -> String:
-	return layer_directory(terrain, layer).path_join(CONTRIBUTION_DIRECTORY)
+	return directory(terrain).path_join(CONTRIBUTION_DIRECTORY).path_join(layer.ensure_identity())
 
 
 static func contribution_manifest_path(terrain: StrataTerrain3D, layer: StrataLayer) -> String:
@@ -408,6 +412,8 @@ static func load_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> 
 	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if not parsed is Dictionary or int(parsed.get("format_version", -1)) != CONTRIBUTION_FORMAT or not parsed.get("contributions") is Dictionary:
 		return _error("%s is not a contribution manifest of format %d" % [path, CONTRIBUTION_FORMAT])
+	if String(parsed.get("layer_id", "")) != layer.ensure_identity():
+		return _error("%s belongs to layer %s, not %s" % [path, String(parsed.get("layer_id", "")), layer.layer_id])
 	var origin: Variant = parsed.get("origin")
 	if not origin is Array or origin.size() != 2 or not is_equal_approx(float(parsed.get("spacing", 0.0)), layer.contribution_spacing) or not Vector2(float(origin[0]), float(origin[1])).is_equal_approx(layer.contribution_origin):
 		return _error("%s was saved for another contribution lattice" % path)
