@@ -391,14 +391,29 @@ func rebuild_preview() -> void:
 	# This is a bounded prototype preview, not production terrain LOD.
 	var nx := clampi(ceili(base_bounds.size.x / maxf(preview_spacing, 0.25)), 1, 192)
 	var nz := clampi(ceili(base_bounds.size.y / maxf(preview_spacing, 0.25)), 1, 192)
+	var step := base_bounds.size / Vector2(nx, nz)
+	var composed := StrataLayerData.compose_dense(
+			StrataProcedural._capture_layers(self, &"height", preview_through_layer), &"height",
+			Vector3(base_bounds.position.x, 0.0, base_bounds.position.y),
+			Vector3(step.x, 0.0, 0.0), Vector3(0.0, 0.0, step.y),
+			Vector2i(nx + 1, nz + 1), base_bounds, false, 0.0)
+	var heights: Image = composed.get("image")
+	# Fractional spacings can round the last native sample just outside the terrain.
+	var native_end := base_bounds.position + step * Vector2(nx, nz)
 	var vertices := PackedVector3Array()
 	var colors := PackedColorArray()
 	var normals := PackedVector3Array()
 	var indices := PackedInt32Array()
 	for z in range(nz + 1):
 		for x in range(nx + 1):
-			var p := base_bounds.position + base_bounds.size * Vector2(float(x) / nx, float(z) / nz)
-			var h := sample_height(p, preview_through_layer)
+			var p := base_bounds.position + step * Vector2(x, z)
+			if x == nx: p.x = base_bounds.end.x
+			if z == nz: p.y = base_bounds.end.y
+			var h: float
+			if heights == null or (x == nx and native_end.x != p.x) or (z == nz and native_end.y != p.y):
+				h = sample_height(p, preview_through_layer)
+			else:
+				h = heights.get_pixel(x, z).r
 			vertices.append(Vector3(p.x, h, p.y))
 			var color := Color("18382d").lerp(Color("4c6244"), clampf((h + 3.0) / 12.0, 0.0, 1.0))
 			if show_overrides and is_instance_valid(preview_through_layer):
