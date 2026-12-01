@@ -126,6 +126,7 @@ func _run() -> void:
 	await directory_bake(scene)
 	_wipe(STORAGE)
 	await embedded_bake(scene)
+	await unchanged_contributions(scene)
 	await retained_generations(scene)
 	await navigation_reach(scene)
 	current_scene = null
@@ -397,4 +398,33 @@ func navigation_reach(scene: Node3D) -> void:
 	nav.track_target = nav.get_path_to(target)
 	check(nav.refresh_runtime_regions([Vector2i(1, 1)]).ok and not nav._tiles.has(key), "actual bake padding also invalidates tracked navigation")
 	target.free()
+	terrain.free()
+
+## No sample changes require no regional publication, but cook metadata still advances.
+func unchanged_contributions(scene: Node3D) -> void:
+	var terrain := small_terrain(scene, "")
+	var layer := terrain.get_node("Rivers") as StrataLayer
+	var host := Node3D.new(); host.name = "UnchangedRiver"; scene.add_child(host)
+	await process_frame
+	var shape := Rect2i(20, 20, 20, 20)
+	check(contribute(host, layer, river(shape, -2.0)).ok and StrataBake.bake(terrain, BAKE).ok, "unchanged-cook fixture starts from a fresh bake")
+	var bake_revision := terrain.runtime_data.bake_revision
+	var unchanged := contribute(host, layer, river(shape, -2.0))
+	check(unchanged.ok and (unchanged.changed[layer.layer_id] as Dictionary).is_empty() and not terrain.is_runtime_bake_stale() and terrain.runtime_data.bake_revision == bake_revision, "an identical contribution recook keeps the bake current without recomposition")
+	StrataContributions.mark_stale(layer, String(host.name), "Fixture producer changed")
+	check(terrain.is_runtime_bake_stale(), "producer intent makes the bake stale until a recook confirms its result")
+	check(contribute(host, layer, river(shape, -2.0)).ok and not terrain.is_runtime_bake_stale(), "an unchanged successful recook acknowledges refreshed producer intent")
+	check(contribute(host, layer, river(shape, -3.0)).ok and terrain.is_runtime_bake_stale(), "a changed contribution leaves pending runtime work")
+	var pending := terrain.pending_runtime_changes()
+	var still_pending := contribute(host, layer, river(shape, -3.0))
+	check(still_pending.ok and (still_pending.changed[layer.layer_id] as Dictionary).is_empty() and terrain.pending_runtime_changes() == pending and terrain.is_runtime_bake_stale() and terrain.runtime_data.bake_revision == bake_revision, "an identical recook never acknowledges or erases an earlier unpublished change")
+	check(terrain.publish_runtime_changes().ok and not terrain.is_runtime_bake_stale(), "the pending changed samples publish explicitly")
+	var base := terrain.get_node("Base") as StrataLayer
+	base.data.set_sample(&"height", Vector2i(20, 20), 35.0)
+	check(contribute(host, layer, river(shape, -3.0)).ok and terrain.is_runtime_bake_stale(), "unchanged contribution acknowledgement preserves unrelated manual edits")
+	check(StrataBake.bake(terrain, BAKE).ok, "a full bake publishes the unrelated manual edit")
+	terrain.runtime_bake_stale = true
+	check(contribute(host, layer, river(shape, -3.0)).ok and terrain.is_runtime_bake_stale(), "an explicit stale flag survives an unchanged contribution recook")
+	check(StrataBake.bake(terrain, BAKE).ok and not terrain.is_runtime_bake_stale(), "a full bake clears explicit staleness")
+	host.free()
 	terrain.free()

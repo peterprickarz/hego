@@ -14,8 +14,17 @@ class DeferredLayer extends StrataLayer:
 ## Models a stored layer whose channel payload and physical metadata restore on first access.
 class LazyLayer extends StrataLayer:
 	var deferred_fields := {}
+	var restore_error := OK
+	func restore_scene_fields(_for_save := false) -> Error:
+		if restore_error != OK: return restore_error
+		if procedural_fields.is_empty():
+			var before := StrataBake.layer_signature(self)
+			procedural_fields = deferred_fields.duplicate()
+			var terrain := get_parent() as StrataTerrain3D
+			if terrain != null: terrain.runtime_layer_fields_restored(self, before)
+		return OK
 	func get_channel_data(channel: StringName) -> StrataLayerData:
-		if procedural_fields.is_empty(): procedural_fields = deferred_fields.duplicate()
+		restore_scene_fields(true)
 		return super.get_channel_data(channel)
 
 var checks := 0
@@ -73,6 +82,7 @@ func run() -> void:
 	remove_tree(storage)
 	var scene := Node3D.new(); root.add_child(scene); current_scene = scene
 	lazy_field_capture(scene)
+	lazy_runtime_freshness(scene)
 	var terrain := StrataTerrain3D.new(); terrain.name = "Terrain"; terrain.base_bounds = Rect2(-4, -4, 8, 8); terrain.storage_directory = storage; scene.add_child(terrain)
 	var hand := StrataLayer.new(); hand.name = "ManualFine"; terrain.add_child(hand)
 	hand.data.set_sample(&"height", Vector2i.ZERO, 0.0)
@@ -204,3 +214,54 @@ func lazy_field_capture(scene: Node3D) -> void:
 		check(field.sample_origin == Vector3(7, 13, -11) and field.sample_step_x == Vector3(2, 0, 0) and field.sample_step_y == Vector3(0, 0, 3) and field.image.get_size() == Vector2i(3, 3) and is_equal_approx(field.image.get_pixel(1, 1).r + field.sample_origin.y, 32.0), "first lazy %s snapshot retains the physical lattice and correct world height" % mode)
 		check(StrataProcedural.token_is_current(initial.token), "first lazy %s snapshot token describes the restored fields" % mode)
 	terrain.free()
+
+## Saved fresh runtime with authoring fields deliberately deferred until queried.
+func deferred_runtime(scene: Node3D, baked: StrataRuntimeData, stale := false) -> Dictionary:
+	var terrain := StrataTerrain3D.new()
+	terrain.set_preview_enabled(false)
+	terrain.base_bounds = Rect2(-4, -4, 8, 8)
+	terrain.runtime_data = baked
+	terrain.runtime_bake_stale = stale
+	var hand := StrataLayer.new(); terrain.add_child(hand)
+	var layer := LazyLayer.new(); layer.procedural = true; terrain.add_child(layer)
+	layer.deferred_fields = {"height": StrataFieldData.from_field(outputs(42.0)[0])}
+	scene.add_child(terrain)
+	return {"terrain": terrain, "layer": layer, "hand": hand}
+
+func lazy_runtime_freshness(scene: Node3D) -> void:
+	var source := StrataTerrain3D.new(); source.set_preview_enabled(false)
+	source.base_bounds = Rect2(-4, -4, 8, 8)
+	var source_layer := StrataLayer.new(); source_layer.procedural = true
+	source_layer.procedural_fields = {"height": StrataFieldData.from_field(outputs(42.0)[0])}
+	source.add_child(source_layer); scene.add_child(source)
+	var baked := StrataBake.bake(source, {"allow_stale_procedural": true})
+	check(baked.ok, "lazy freshness fixture has a saved runtime bake")
+	if not baked.ok: source.free(); return
+	for mode in ["fresh", "edited_after_restore", "saved_stale", "explicit_stale", "nonfield_edit", "unrelated_edit", "pending", "failed_restore"]:
+		var fixture := deferred_runtime(scene, source.runtime_data, mode == "saved_stale")
+		var terrain: StrataTerrain3D = fixture.terrain
+		var layer: LazyLayer = fixture.layer
+		check(layer.procedural_fields.is_empty(), "%s: loading a baked scene keeps authoring fields deferred" % mode)
+		match mode:
+			"explicit_stale": terrain.runtime_bake_stale = true
+			"nonfield_edit": layer.enabled = false
+			"unrelated_edit": (fixture.hand as StrataLayer).data.set_sample(&"height", Vector2i.ZERO, 7.0)
+			"pending": terrain.note_runtime_change(layer, [Rect2(-4, -4, 2, 2)], PackedStringArray(["height"]))
+			"failed_restore": layer.restore_error = ERR_CANT_OPEN
+		var before: Variant = terrain._runtime_signature
+		var restored := layer.restore_scene_fields(true)
+		if mode == "fresh":
+			check(restored == OK and not terrain.is_runtime_bake_stale() and terrain._runtime_signature == StrataBake.stack_signature(terrain), "a trusted first restore fills only its initially empty runtime baseline")
+		elif mode == "edited_after_restore":
+			(layer.procedural_fields.height as StrataFieldData).data.set_sample(&"height", Vector2i(1, 1), 99.0)
+			var changed_before := StrataBake.layer_signature(layer)
+			terrain.runtime_layer_fields_restored(layer, changed_before)
+			check(terrain.is_runtime_bake_stale(), "restoration acknowledgement cannot absorb edits to already loaded fields")
+		elif mode == "pending":
+			check(terrain._runtime_signature == before and terrain.pending_runtime_changes().areas == 1 and terrain.is_runtime_bake_stale(), "a pending dirty layer cannot have its restoration acknowledged")
+		elif mode == "failed_restore":
+			check(restored == ERR_CANT_OPEN and layer.procedural_fields.is_empty() and terrain._runtime_signature == before, "a failed restore does not establish a new baseline")
+		else:
+			check(terrain.is_runtime_bake_stale(), "%s remains stale after restoring saved fields" % mode)
+		terrain.free()
+	source.free()

@@ -644,7 +644,10 @@ static func _apply(key: String, changes: Array, verb: String, fresh: bool = fals
 	for plan in plans:
 		var layer: StrataLayer = plan.layer
 		var terrain := layer.get_parent() as StrataTerrain3D
-		if terrain == null or (plan.changed as Dictionary).is_empty(): continue
+		if terrain == null: continue
+		if (plan.changed as Dictionary).is_empty():
+			terrain.runtime_contribution_unchanged(layer)
+			continue
 		terrain.note_runtime_change(layer, plan.areas, PackedStringArray((plan.changed as Dictionary).keys()))
 		if terrain.runtime_local_updates and terrain.runtime_data != null: runtime[layer.layer_id] = terrain.last_runtime_update
 	var message := "%s on %d layers" % [verb, plans.size()]

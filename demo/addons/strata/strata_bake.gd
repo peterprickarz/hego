@@ -13,13 +13,18 @@ const NavProfiles := preload("strata_nav_profiles.gd")
 ## Stored on the terrain after a bake; any difference marks the bake stale.
 static func stack_signature(terrain: StrataTerrain3D) -> Array:
 	var signature: Array = [terrain.base_bounds]
-	for layer in terrain.get_layers():
-		var fields := {}
-		for name in layer.procedural_fields:
-			var field: StrataFieldData = layer.procedural_fields[name]
-			fields[name] = field.signature() if field != null else {}
-		signature.append([layer.get_instance_id(), layer.enabled, layer.composition_modes.duplicate(true), layer.data.get_instance_id(), layer.data.get_revision(), layer.procedural, layer.procedural_revision, layer.procedural_stale if layer.procedural else false, layer.producer_id, layer.producer_intent_revision, fields])
+	for layer in terrain.get_layers(): signature.append(layer_signature(layer))
 	return signature
+
+## One layer's in-session state, without loading deferred fields. A stored-layer implementation
+## may capture it immediately before restoring its saved fields, then notify its terrain through
+## runtime_layer_fields_restored after successful installation. This is not a disk content hash.
+static func layer_signature(layer: StrataLayer) -> Array:
+	var fields := {}
+	for name in layer.procedural_fields:
+		var field: StrataFieldData = layer.procedural_fields[name]
+		fields[name] = field.signature() if field != null else {}
+	return [layer.get_instance_id(), layer.enabled, layer.composition_modes.duplicate(true), layer.data.get_instance_id(), layer.data.get_revision(), layer.procedural, layer.procedural_revision, layer.procedural_stale if layer.procedural else false, layer.producer_id, layer.producer_intent_revision, fields]
 
 const DEFAULT_BATCH := 32
 ## Version of StrataRuntimeData.bake_recipe this script writes and update_regions reads.
