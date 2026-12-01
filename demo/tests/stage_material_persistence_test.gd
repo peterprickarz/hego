@@ -1,7 +1,16 @@
 extends SceneTree
 ## Artificial small cook fixtures in a disposable user:// storage directory only.
 ## Forced filesystem failures and zero-total material coverage are intentional;
-## no HAPI or user saves.
+## no HAPI or user saves. About 2 seconds headless.
+class DeferredLayer extends StrataLayer:
+	var deferred_fields := {}
+	var restore_error := OK
+	var save_requests := 0
+	func restore_scene_fields(for_save := false) -> Error:
+		if for_save: save_requests += 1
+		if restore_error != OK: return restore_error
+		procedural_fields = deferred_fields
+		return OK
 var checks := 0
 var failures := 0
 var storage := "user://stage_persistence_%d" % OS.get_process_id()
@@ -128,6 +137,25 @@ func run() -> void:
 		if layer.procedural: continue
 		var saved := StrataStorage.save_layer_data(terrain, layer)
 		check(saved.ok and FileAccess.file_exists(StrataStorage.layer_data_path(terrain, layer)), "a hand layer saves to its fixed file: " + String(layer.name))
+	# Deferred scene fields must be restored before saving; failure cannot erase a
+	# previously saved field set or trigger legacy directory discovery on load.
+	var deferred := DeferredLayer.new()
+	deferred.name = "DeferredFixture"
+	deferred.procedural = true
+	terrain.add_child(deferred)
+	deferred.deferred_fields = {"height": StrataFieldData.from_field(outputs(42.0)[0])}
+	var saved_signals := [0]
+	deferred.procedural_fields_saved.connect(func(): saved_signals[0] += 1)
+	check(StrataStorage.save_procedural_fields(terrain, deferred).ok, "save restores deferred fields")
+	var deferred_folder := StrataStorage.layer_directory(terrain, deferred)
+	var deferred_hashes := file_hashes(deferred_folder)
+	check(deferred.save_requests == 1 and saved_signals[0] == 1 and deferred_hashes.has("height.res"), "successful deferred save emits exactly one completion signal")
+	deferred.procedural_fields = {}
+	deferred.restore_error = ERR_UNAVAILABLE
+	check(not StrataStorage.save_procedural_fields(terrain, deferred).ok, "failed restore rejects save")
+	check(file_hashes(deferred_folder) == deferred_hashes and saved_signals[0] == 1, "failed restore preserves files and emits no save signal")
+	StrataStorage.load_layers(terrain)
+	check(deferred.procedural_fields.is_empty(), "deferred load failure does not discover and substitute old fields")
 	DirAccess.remove_absolute(ProjectSettings.globalize_path(fixture_path))
 	current_scene = null; scene.free()
 	remove_tree(storage)

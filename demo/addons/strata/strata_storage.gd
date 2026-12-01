@@ -118,6 +118,9 @@ static func save_layer_data(terrain: StrataTerrain3D, layer: StrataLayer) -> Dic
 static func save_procedural_fields(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
 	if not has_storage(terrain):
 		return _error("This terrain has no storage directory")
+	var restored := layer.restore_scene_fields(true)
+	if restored != OK and restored != ERR_DOES_NOT_EXIST:
+		return _error("Could not restore all scene fields for %s. Storage was left intact." % layer.name)
 	var folder := layer_directory(terrain, layer)
 	var made := _ensure_directory(folder)
 	if not made.ok:
@@ -139,6 +142,7 @@ static func save_procedural_fields(terrain: StrataTerrain3D, layer: StrataLayer)
 		if file.get_extension() == "res" and not keep.has(file):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(folder.path_join(file)))
 			result.saved.append("removed " + folder.path_join(file))
+	layer.procedural_fields_saved.emit()
 	return result
 
 
@@ -238,7 +242,7 @@ static func load_layers(terrain: StrataTerrain3D) -> PackedStringArray:
 		return filled
 	for layer in terrain.get_layers():
 		if layer.procedural:
-			if not layer.procedural_fields.is_empty():
+			if layer.restore_scene_fields() != ERR_DOES_NOT_EXIST:
 				continue
 			var folder := layer_directory(terrain, layer)
 			if not DirAccess.dir_exists_absolute(folder):
