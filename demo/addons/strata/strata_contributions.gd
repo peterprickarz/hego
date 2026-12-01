@@ -250,7 +250,9 @@ static func begin(host: Node, key: String, targets: Array, inputs: Array, contex
 		_pending[owner_key][key] = {"generation": _generations[generation_key], "reads": read_layers}
 		_publish_reads(owner_key)
 		var existing: StrataContribution = layer.contributions.get(key)
-		if existing != null: existing.status = "Cooking generation %d; previous contribution retained" % _generations[generation_key]
+		if existing != null:
+			existing.reload_pending = false
+			existing.status = "Cooking generation %d; previous contribution retained" % _generations[generation_key]
 	var id := _next_ticket
 	_next_ticket += 1
 	_tickets[id] = {"host": weakref(host), "key": key, "targets": declared, "generations": generations, "inputs": tokens, "reads": read_layers, "context": context.duplicate(true)}
@@ -394,6 +396,9 @@ static func commit(ticket: Dictionary, results: Array) -> Dictionary:
 			contribution.producer_instance = host.get_instance_id()
 			contribution.producer_signature = state.context.get("signature", {}).duplicate(true)
 			contribution.source_tokens.assign(state.inputs)
+			var evidence: Dictionary = state.context.get("reload_evidence", {})
+			if not evidence.is_empty():
+				contribution.reload_receipt = {"version": 1, "evidence": evidence.duplicate(true), "target": reload_target_digest(layer), "output": contribution_digest(contribution)}
 		prepared[identity] = contribution
 	if prepared.size() != state.targets.size(): return reject(ticket, "A declared contribution target is missing; previous contributions retained")
 	# Final check and publication have no awaits or notifications in between.
@@ -510,6 +515,8 @@ static func _successor(source: StrataContribution, current: StrataContribution) 
 	copy.producer_path = source.producer_path
 	copy.producer_instance = source.producer_instance
 	copy.producer_signature = source.producer_signature.duplicate(true)
+	copy.reload_receipt = source.reload_receipt.duplicate(true)
+	copy.reload_pending = source.reload_pending
 	copy.datums = source.datums.duplicate()
 	copy.data = source.data
 	copy.revision = (current.revision if current != null else source.revision) + 1
@@ -790,13 +797,15 @@ static func rebuild(layer: StrataLayer) -> Dictionary:
 
 ## Called when a contribution layer enters the scene or its contributions were loaded from
 ## storage: rebuilds the merged result and marks every contribution stale until its producer
-## cooks again (their input tokens are not saved).
+## cooks again or verifies saved evidence and installs new session tokens (tokens are not saved).
 static func loaded(layer: StrataLayer) -> void:
 	for key in layer.contributions:
 		var contribution: StrataContribution = layer.contributions[key]
 		if contribution != null:
 			contribution.stale = true
-			contribution.status = "Loaded; explicit recook required"
+			contribution.reload_pending = true
+			contribution.source_tokens.clear()
+			contribution.status = "Loaded; verification or explicit recook required"
 	if layer.procedural_fields.is_empty() and not layer.contributions.is_empty():
 		var rebuilt := rebuild(layer)
 		if not rebuilt.ok:
@@ -827,8 +836,104 @@ static func check_sources(layer: StrataLayer) -> bool:
 ## Marks contribution [param key] stale (its producer's inputs or parameters changed).
 static func mark_stale(layer: StrataLayer, key: String, reason: String) -> void:
 	var contribution: StrataContribution = layer.contributions.get(key)
-	if contribution == null or contribution.stale: return
+	if contribution == null: return
+	contribution.reload_pending = false
+	if contribution.stale: return
 	contribution.stale = true
 	contribution.status = reason
 	_refresh_status(layer, "Contribution %s: %s" % [key, reason])
 	layer.mark_producer_intent()
+
+
+## Stable SHA256 of value data. Dictionaries are ordered by encoded key; image/packed-array
+## bytes are hashed natively, never by looping over samples. Objects other than Image are not
+## supported: callers pass explicit content descriptors, never live resource identities.
+static func content_digest(value: Variant) -> String:
+	var hashing := HashingContext.new()
+	hashing.start(HashingContext.HASH_SHA256)
+	_digest_value(hashing, value)
+	return hashing.finish().hex_encode()
+
+
+static func _digest_value(hashing: HashingContext, value: Variant) -> void:
+	hashing.update(var_to_bytes(typeof(value)))
+	if value is Dictionary:
+		var keys: Array = value.keys()
+		keys.sort_custom(func(a, b): return var_to_bytes(a).hex_encode() < var_to_bytes(b).hex_encode())
+		hashing.update(var_to_bytes(keys.size()))
+		for key in keys:
+			_digest_value(hashing, key)
+			_digest_value(hashing, value[key])
+	elif value is Array:
+		hashing.update(var_to_bytes(value.size()))
+		for entry in value: _digest_value(hashing, entry)
+	elif value is Image:
+		hashing.update(var_to_bytes([value.get_size(), value.get_format(), value.has_mipmaps()]))
+		hashing.update(value.get_data())
+	else:
+		hashing.update(var_to_bytes(value))
+
+
+## Bounded contributor bytes, including ownership, datums and merge priority. Enabled is a
+## lifecycle switch, not cooked content; toggling it keeps the same evidence.
+static func contribution_digest(contribution: StrataContribution) -> String:
+	return content_digest([contribution.format_version, contribution.key, contribution.priority, contribution.datums, contribution.data.snapshot()])
+
+
+## Persistent target contract, independent of scene instance IDs and other contributors.
+static func reload_target_digest(layer: StrataLayer) -> String:
+	var terrain := layer.get_parent() as StrataTerrain3D
+	var order: Array = []
+	for entry in terrain.get_layers(): order.append(entry.ensure_identity())
+	return content_digest([layer.ensure_identity(), layer.procedural, lattice(layer), layer.contribution_rules, order, terrain.base_bounds, terrain.global_transform])
+
+
+## Receipt shape is checked before comparisons, so corrupt but loadable metadata fails closed.
+static func valid_reload_receipt(receipt: Dictionary) -> bool:
+	return receipt.get("version") is int and receipt.version == 1 and receipt.get("evidence") is Dictionary and not receipt.evidence.is_empty() and receipt.get("target") is String and receipt.get("output") is String
+
+
+## Verifies a loaded cache using producer evidence recomputed by its bridge. The caller must
+## compare actual external inputs/definition content, not merely saved paths. This also verifies
+## target/output integrity and restores the cycle-checked dependency graph and session tokens.
+## It never replaces samples/revisions, clears runtime dirty areas, or revives a cache explicitly
+## invalidated in this session. Legacy receipts require one ordinary recook.
+static func revalidate_loaded(host: Node, layer: StrataLayer, key: String, inputs: Array, evidence: Dictionary) -> Dictionary:
+	if not is_instance_valid(host) or not host.is_inside_tree() or not is_instance_valid(layer) or not layer.is_inside_tree() or not layer.is_contribution_layer(): return _error("Reload verification needs a live producer and contribution layer")
+	if not layer.contribution_load_error.is_empty(): return _error("Saved contributions need recovery: " + layer.contribution_load_error)
+	var contribution: StrataContribution = layer.contributions.get(key)
+	if contribution == null: return _error("Missing cached contribution " + key)
+	if not contribution.reload_pending: return _error("Contribution is not awaiting reload verification")
+	if producer_of(layer, contribution) != host: return _error("Cached contribution producer is missing or different")
+	var owner_key := _owner_key(layer)
+	if (_pending.get(owner_key, {}) as Dictionary).has(key): return _error("Contribution has a cook in flight")
+	if not layer.data.get_channel_names().is_empty(): return _error("Contribution layer contains manual data")
+	var receipt := contribution.reload_receipt
+	if not valid_reload_receipt(receipt) or evidence.is_empty() or receipt.evidence != evidence: return _error("Cached contribution input/producer evidence differs or is missing")
+	if not contribution.check().ok or receipt.get("target", "") != reload_target_digest(layer) or receipt.get("output", "") != contribution_digest(contribution): return _error("Cached contribution target or output content differs")
+	var tokens: Array[Dictionary] = []
+	var reads: Array = []
+	for input in inputs:
+		if not input is Dictionary or not input.get("ok", false) or not input.get("token") is Dictionary or not StrataProcedural.token_is_current(input.token): return _error("Reload input snapshot is invalid or stale")
+		tokens.append(input.token.duplicate(true))
+		for dependency in input.token.get("layers", []):
+			if dependency.ref.get_ref() == layer: return _error("Contribution feedback in reload input")
+			reads.append(dependency.ref)
+	var owners: Dictionary = StrataProcedural._owners.duplicate()
+	owners[layer.get_instance_id()] = {"host": weakref(layer), "key": owner_key}
+	var committed: Dictionary = (_reads.get(owner_key, {}) as Dictionary).duplicate()
+	committed[key] = reads
+	var proposed: Dictionary = StrataProcedural._reads.duplicate()
+	proposed[owner_key] = _union(committed, _pending.get(owner_key, {}))
+	if StrataProcedural._cycle(owner_key, owners, proposed, [], {}): return _error("Terrain producer dependency cycle during reload verification")
+	StrataProcedural._owners = owners
+	_reads[owner_key] = committed
+	_publish_reads(owner_key)
+	contribution.source_tokens = tokens
+	contribution.producer_instance = host.get_instance_id()
+	contribution.reload_pending = false
+	contribution.stale = false
+	contribution.status = "Saved contribution verified"
+	_refresh_status(layer, "Saved contribution %s verified" % key)
+	(layer.get_parent() as StrataTerrain3D).runtime_contribution_unchanged(layer)
+	return {"ok": true, "message": contribution.status}

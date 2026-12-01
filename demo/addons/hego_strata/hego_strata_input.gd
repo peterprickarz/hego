@@ -29,6 +29,7 @@ func sync(host: Node, existing_node: Variant, node: Node, settings: Dictionary) 
 	var source := snapshot(node, settings)
 	var cook: Variant = settings.get("_cook")
 	if cook is Dictionary and source.get("ok", false):
+		source["reload_source"] = HEGoStrataOutput.reload_source(host, node, settings)
 		HEGoStrataOutput.record_input(cook, source)
 	return await upload(host, existing_node, node, source)
 

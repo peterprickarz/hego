@@ -27,3 +27,34 @@ it does not roll back a successful Strata publication if a later extension or ha
 
 Attribute contract and examples: `docs/strata/houdini.md`; the island
 demo's HDAs are documented in `docs/development/island_hda.md`.
+
+
+Contribution cooks can opt into verified cache reuse after scene reload. In
+`cook_prepare`, after finalizing the ordinary input rows and before uploads, call
+`HEGoStrataOutput.prepare_cached_contribution(host, cook_state, definition_path)` and
+reject its failure. The path must name the authoritative saved HDA actually used by
+that cook. Save Session Sync definition edits first: the file hash cannot attest to
+an unsaved Houdini network or undeclared external dependencies. `commit_cook` checks
+that graph and definition bytes stayed unchanged during the cook and stores a receipt
+with each contribution. A direct `publish` caller must obtain
+`cached_cook_evidence(host, cook_state)` and pass its successful `evidence` as the final
+argument; omitting it retains the ordinary recook-on-reload behavior.
+
+Before reusing an unchanged sibling, restore its upstream authoring fields, then call
+`HEGoStrataOutput.revalidate_cached_contribution(sibling, layer, definition_path)`.
+Success verifies the saved preset, input rows, graph points/connections/attributes,
+transforms, HDA file content, actual bounded terrain value/ownership/coverage images,
+target lattice/rules/order, and cached contribution bytes. It restores live source
+tokens and cycle-checked dependency read sets without changing samples, revisions or
+pending runtime edits. Subsequent checks use those tokens and graph/HDA/host proof;
+they do not recompose terrain snapshots again during the same session.
+
+This opt-in supports explicit `HEGoGraph3D` and bounded Strata inputs only; Include
+Children and other input kinds are rejected. Definitions are identified by content,
+so the caller supplies the current path again after moving the project. There is no
+Houdini session or sibling cook involved in verification. Missing legacy receipts need
+one normal cook before saving; edited sources, definitions, producer parameters,
+ambiguous/orphaned producers, corrupt output, explicit invalidation and cooks already
+in flight fail closed and preserve the previous cache. A genuinely stale sibling still
+requires its own recook. Receipts cover terrain contributions, not arbitrary generated
+meshes or dependencies that the producer did not declare.

@@ -103,8 +103,10 @@ func commit_cook(context: HEGoOutputContext) -> Dictionary:
 		unchanged = preset.ok and preset.value is PackedByteArray and preset.value == cook.parm_stash
 	if not unchanged:
 		return _refuse(host, fields, "The HEGo node's parameters, inputs or transform changed during this cook")
+	var proof := cached_cook_evidence(host, cook)
+	if not proof.ok: return _refuse(host, fields, proof.message)
 	var guard := func() -> bool: return signature(host) == cooked
-	return publish(host, fields, cook.get(COOK_KEY, {}).get("inputs", []), cooked, guard)
+	return publish(host, fields, cook.get(COOK_KEY, {}).get("inputs", []), cooked, guard, proof.evidence)
 
 
 # ─────────────────────────────────────────────
@@ -118,7 +120,7 @@ func commit_cook(context: HEGoOutputContext) -> Dictionary:
 ## layer; [param guard], when valid, must still return true at commit. Fields without a
 ## target path are ignored. Needs no Houdini session, so tests and fixtures publish through
 ## it with fields of their own. Returns the transaction's [code]{ok, message}[/code].
-static func publish(host: Node, fields: Array, inputs: Array, host_signature: Dictionary = {}, guard: Callable = Callable()) -> Dictionary:
+static func publish(host: Node, fields: Array, inputs: Array, host_signature: Dictionary = {}, guard: Callable = Callable(), reload_evidence: Dictionary = {}) -> Dictionary:
 	if not host is Node3D or not host.is_inside_tree() or not _valid_transform(host.global_transform):
 		return _refuse(host, fields, "HEGo terrain hosts must be in the scene with translation/yaw and unit scale")
 	var routed := route_fields(host, fields)
@@ -134,7 +136,7 @@ static func publish(host: Node, fields: Array, inputs: Array, host_signature: Di
 	if not shared.is_empty():
 		if shared.size() != routed.targets.size():
 			return _refuse(host, fields, "A cook publishes either to contribution layers or to ordinary procedural layers, not both")
-		var context := {"guard": guard, "signature": host_signature, "priority": _priority_of(fields)}
+		var context := {"guard": guard, "signature": host_signature, "priority": _priority_of(fields), "reload_evidence": reload_evidence}
 		var key := contributor_key(host, shared)
 		if key.is_empty():
 			return _refuse(host, fields, "Another node carries this node's contributor identity (%s) and the recorded producer cannot be resolved, so which one is the copy is unknown; clear that metadata on the copy" % String(host.get_meta(CONTRIBUTOR_META, "")))
@@ -200,6 +202,123 @@ static func route_fields(host: Node, fields: Array) -> Dictionary:
 	for identity in layers:
 		targets.append({"layer": layers[identity]})
 	return {"ok": true, "targets": targets, "results": results.values()}
+
+
+## Opt-in reload proof for a contribution cook. Call from cook_prepare after input rows are
+## finalized, before any uploads. The supplied file must be the authoritative saved definition
+## used by this cook (unsaved Session Sync networks cannot be proven by its file hash).
+## Only explicit graph and bounded Strata input rows are supported; unsupported inputs reject
+## this opt-in, while ordinary bridge publication remains available without reload receipts.
+## The current file path is runtime-only: portable receipts contain its content hash.
+static func prepare_cached_contribution(host: Node, cook: Dictionary, definition_path: String) -> Dictionary:
+	var proof := _reload_producer(host, definition_path)
+	if not proof.ok: return proof
+	if not cook.get(COOK_KEY) is Dictionary: cook[COOK_KEY] = {}
+	cook[COOK_KEY].reload_prepared = {"producer": proof.producer, "definition_path": definition_path}
+	return {"ok": true, "message": "Contribution reload proof prepared"}
+
+
+## Captures the descriptor used for an actual uploaded terrain snapshot. Internal cook state
+## is excluded; supported terrain settings and paths are retained in the producer's row proof.
+static func reload_source(host: Node, layer: StrataLayer, settings: Dictionary) -> Dictionary:
+	var options := {}
+	for name in ["terrain_mode", "terrain_channels", "terrain_spacing", "terrain_channel_spacings", "terrain_max_samples", "terrain_compact_empty", "terrain_bounds"]:
+		if settings.has(name): options[name] = settings[name]
+	return {"path": String(host.get_path_to(layer)), "layer_id": layer.ensure_identity(), "settings": options.duplicate(true)}
+
+
+static func _reload_producer(host: Node, definition_path: String) -> Dictionary:
+	if not is_instance_valid(host) or not host.is_inside_tree(): return {"ok": false, "message": "Reload proof needs a live host"}
+	var definition := FileAccess.get_sha256(definition_path)
+	if definition.is_empty(): return {"ok": false, "message": "Reload proof definition is missing or unreadable: " + definition_path}
+	var rows: Variant = host.get("input_stash")
+	if not rows is Array: return {"ok": false, "message": "Reload proof needs explicit HEGo input rows"}
+	var descriptors: Array = []
+	var terrain_inputs: Array = []
+	for row in rows:
+		if not row is Dictionary or not row.get("inputs", []) is Array or not row.get("settings", {}) is Dictionary: return {"ok": false, "message": "Malformed reload input row"}
+		var settings: Dictionary = row.get("settings", {})
+		if settings.get("include_children", false): return {"ok": false, "message": "Reload proof requires explicit inputs, without Include Children"}
+		for path in row.get("inputs", []):
+			var node := HEGoInputNodes.resolve_input_node(host, path)
+			if node is StrataLayer and node.get_parent() is StrataTerrain3D:
+				if not settings.get("terrain_bounds") is Rect2: return {"ok": false, "message": "Reload proof requires bounded terrain inputs"}
+				var source := reload_source(host, node, settings)
+				terrain_inputs.append(source)
+				descriptors.append(source)
+			elif node is HEGoGraph3D:
+				descriptors.append({"path": String(path), "graph": StrataContributions.content_digest([node.points, node.connections, node.point_attribs, node.connection_attribs, node.global_transform])})
+			else:
+				return {"ok": false, "message": "Reload proof input is missing or unsupported: " + String(path)}
+	var stable := signature(host).duplicate(true)
+	# HEGo captures the actual parameter preset after uploads, including Session Sync changes.
+	# commit_cook checks that preset separately; preparation guards graph/definition/rows.
+	stable.erase("parameters")
+	return {"ok": true, "producer": {"host": stable, "definition": definition, "inputs": descriptors, "terrain_inputs": terrain_inputs}}
+
+
+static func _snapshot_digest(snapshot: Dictionary) -> String:
+	var identities: Array = []
+	for dependency in snapshot.token.layers:
+		identities.append(dependency.state.id)
+	return StrataContributions.content_digest([snapshot.fields, snapshot.token.mode, identities, snapshot.token.bounds, snapshot.token.transform])
+
+
+## Checks the prepared graph/definition against their current bytes and seals the *actual*
+## uploaded terrain snapshots. A graph edited during the cook cannot bless older output.
+## Public for extensions/tests that publish already-fetched fields via publish(..., evidence).
+static func cached_cook_evidence(host: Node, cook: Dictionary) -> Dictionary:
+	var state: Dictionary = cook.get(COOK_KEY, {})
+	if not state.has("reload_prepared"): return {"ok": true, "evidence": {}}
+	var prepared: Dictionary = state.reload_prepared
+	var current := _reload_producer(host, prepared.definition_path)
+	if not current.ok: return current
+	if current.producer != prepared.producer: return {"ok": false, "message": "Contribution graph, definition or input rows changed during cook"}
+	var snapshots: Array = state.get("inputs", [])
+	var expected: Array = prepared.producer.terrain_inputs
+	if snapshots.size() != expected.size(): return {"ok": false, "message": "Reload proof does not cover every uploaded terrain input"}
+	var sources: Array = []
+	for index in snapshots.size():
+		var snapshot: Dictionary = snapshots[index]
+		if not snapshot.get("ok", false) or not StrataProcedural.token_is_current(snapshot.get("token", {})) or snapshot.get("reload_source", {}) != expected[index]: return {"ok": false, "message": "Reload proof terrain input differs from its prepared row"}
+		sources.append({"source": expected[index], "digest": _snapshot_digest(snapshot)})
+	return {"ok": true, "evidence": {"producer": prepared.producer.duplicate(true), "sources": sources}}
+
+
+## Verifies a loaded producer's saved contribution without cooking it. Call after restoring
+## upstream authoring fields. The host must uniquely carry its saved contributor key, and its
+## preset, graph, saved HDA, bounded source snapshots, target contract and cached output bytes
+## must all match. Failures leave the previous cache and stale state intact. A successful check
+## rebinds session tokens/read sets once; later edits use the normal freshness guards.
+static func revalidate_cached_contribution(host: Node, layer: StrataLayer, definition_path: String) -> Dictionary:
+	if not is_instance_valid(host) or not is_instance_valid(layer): return {"ok": false, "message": "Cached contribution producer or layer is missing"}
+	if not layer.is_inside_tree() or not host.is_inside_tree() or not layer.is_contribution_layer() or not layer.contribution_load_error.is_empty(): return {"ok": false, "message": "Contribution layer is unavailable or needs storage recovery"}
+	var key := String(host.get_meta(CONTRIBUTOR_META, ""))
+	var contribution: StrataContribution = layer.contributions.get(key)
+	if key.is_empty() or contribution == null: return {"ok": false, "message": "No saved contribution for " + String(host.name)}
+	if _key_holders(_scene_root(host), key).size() != 1 or _contribution_producer(layer, key, contribution) != host: return {"ok": false, "message": "Saved contributor identity is ambiguous or orphaned: " + key}
+	if not contribution.reload_pending and (contribution.stale or not contribution.sources_current()): return {"ok": false, "message": "Contribution was invalidated after loading; recook required"}
+	if signature(host) != contribution.producer_signature: return {"ok": false, "message": "Saved producer parameters, inputs or transform changed: " + String(host.name)}
+	var current := _reload_producer(host, definition_path)
+	if not current.ok: return current
+	if not StrataContributions.valid_reload_receipt(contribution.reload_receipt): return {"ok": false, "message": "Missing or malformed cached contribution receipt: " + String(host.name)}
+	var saved: Dictionary = contribution.reload_receipt.evidence
+	if not saved.get("producer") is Dictionary or not saved.get("sources") is Array: return {"ok": false, "message": "Malformed cached contribution evidence: " + String(host.name)}
+	if saved.is_empty() or saved.get("producer", {}) != current.producer: return {"ok": false, "message": "Saved graph/definition proof differs or is missing: " + String(host.name)}
+	if (StrataContributions._pending.get(StrataContributions._owner_key(layer), {}) as Dictionary).has(key): return {"ok": false, "message": "Contribution has a cook in flight"}
+	if contribution.reload_receipt.get("target", "") != StrataContributions.reload_target_digest(layer): return {"ok": false, "message": "Saved contribution target changed"}
+	if not contribution.reload_pending: return {"ok": true, "message": "Contribution is already verified"}
+	var snapshots: Array = []
+	var sources: Array = []
+	for source in current.producer.terrain_inputs:
+		var selected := host.get_node_or_null(NodePath(source.path)) as StrataLayer
+		if selected == null: return {"ok": false, "message": "Saved terrain input is missing: " + String(source.path)}
+		var snapshot := HEGoStrataInput.snapshot(selected, source.settings)
+		if not snapshot.ok: return snapshot
+		snapshots.append(snapshot)
+		sources.append({"source": source, "digest": _snapshot_digest(snapshot)})
+	var evidence := {"producer": current.producer, "sources": sources}
+	return StrataContributions.revalidate_loaded(host, layer, key, snapshots, evidence)
 
 
 ## Records [param snapshot], one Strata input uploaded for this cook, in the shared cook

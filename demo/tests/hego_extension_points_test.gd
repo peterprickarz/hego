@@ -2,6 +2,8 @@ extends SceneTree
 ## HEGo's extension points with the HEGo Strata bridge installed. Never starts Houdini:
 ## Strata results are fabricated and published through HEGoStrataOutput.publish, the entry
 ## point the bridge's output handler hands a fetched cook to.
+## About 3 seconds headless on the Windows workstation. Includes persisted reload proofs,
+## input races, corrupt-cache rejection and session dependency rebinding; no Houdini session.
 ## Needs a project with addons/hego, addons/strata and addons/hego_strata;
 ## demo/tests/addon_split_runner.py stages one.
 
@@ -240,5 +242,137 @@ func run() -> void:
 	river_a.free(); river_b.free()
 
 	scene.free()
+	reload_proofs()
 	print("HEGO_EXTENSION_POINTS_TEST: %s (%d checks, %d failures)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
 	quit(0 if failures == 0 else 1)
+
+
+func proof_cook(host: HEGoNode3D, source: StrataLayer, settings: Dictionary, definition: String) -> Dictionary:
+	var cook := {}
+	var prepared := HEGoStrataOutput.prepare_cached_contribution(host, cook, definition)
+	check(prepared.ok, "bounded graph/terrain producer prepares reload evidence")
+	var snapshot := HEGoStrataInput.snapshot(source, settings)
+	snapshot.reload_source = HEGoStrataOutput.reload_source(host, source, settings)
+	HEGoStrataOutput.record_input(cook, snapshot)
+	return cook
+
+
+func load_proof(layer: StrataLayer, key: String, path: String) -> StrataContribution:
+	var record := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE) as StrataContribution
+	layer.contributions = {key: record}
+	layer.procedural_fields = {}
+	StrataContributions.loaded(layer)
+	# A fresh process has no session dependency registry.
+	var owner := StrataContributions._owner_key(layer)
+	StrataContributions._reads.erase(owner)
+	StrataProcedural._reads.erase(owner)
+	StrataProcedural._owners.erase(layer.get_instance_id())
+	return record
+
+
+func reload_proofs() -> void:
+	# Artificial definition bytes exercise content identity; this never loads an HDA.
+	var definition := "user://strata_reload_proof.hda"
+	var saved := "user://strata_reload_proof.res"
+	var file := FileAccess.open(definition, FileAccess.WRITE); file.store_string("saved definition v1"); file.close()
+	var scene := Node3D.new(); root.add_child(scene)
+	var terrain := StrataTerrain3D.new(); terrain.name = "Terrain"; terrain.set_preview_enabled(false); terrain.base_bounds = Rect2(0, 0, 4, 4)
+	var source := StrataLayer.new(); source.name = "Source"; terrain.add_child(source)
+	var flat := Image.create(5, 5, false, Image.FORMAT_RF); flat.fill(Color(4, 0, 0, 1))
+	source.data.replace_dense(&"height", Vector2i.ZERO, flat)
+	var layer := StrataLayer.new(); layer.name = "Shared"; layer.procedural = true; layer.contribution_spacing = 1.0
+	layer.contribution_rules = {"height": {"merge": "min", "composition": "add"}}
+	terrain.add_child(layer); scene.add_child(terrain)
+	var graph := HEGoGraph3D.new(); graph.name = "Guide"; graph.points = PackedVector3Array([Vector3.ZERO, Vector3(2, 0, 2)]); graph.connections = PackedInt32Array([0, 1]); scene.add_child(graph)
+	var host := HEGoNode3D.new(); host.name = "River"; host.asset_name = "Sop/proof_fixture"; scene.add_child(host)
+	var settings := {"terrain_input": true, "terrain_bounds": Rect2(0, 0, 4, 4), "terrain_spacing": 1.0}
+	host.input_stash = [{"inputs": ["../Guide"], "settings": {}}, {"inputs": ["../Terrain/Source"], "settings": settings}]
+	var cook := proof_cook(host, source, settings, definition)
+	var evidence := HEGoStrataOutput.cached_cook_evidence(host, cook)
+	check(evidence.ok and not evidence.evidence.is_empty(), "proof seals actual uploaded source fields")
+	graph.points[0] = Vector3(1, 0, 0)
+	check(not HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "graph edit during cook rejects proof before publication")
+	graph.points[0] = Vector3.ZERO
+	file = FileAccess.open(definition, FileAccess.WRITE); file.store_string("edited during cook"); file.close()
+	check(not HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "definition edit during cook rejects proof")
+	file = FileAccess.open(definition, FileAccess.WRITE); file.store_string("saved definition v1"); file.close()
+	var result := HEGoStrataOutput.publish(host, [shared_volume(-2.0)], cook.hego_strata.inputs, HEGoStrataOutput.signature(host), Callable(), evidence.evidence)
+	check(result.ok, "proof-bearing publication succeeds")
+	var key := String(host.get_meta(HEGoStrataOutput.CONTRIBUTOR_META))
+	check(ResourceSaver.save(layer.contributions[key], saved) == OK, "reload receipt persists with bounded contribution data")
+	var record := load_proof(layer, key, saved)
+	var output_digest := StrataContributions.contribution_digest(record)
+	var revision := record.revision
+	var dirty_before := terrain.pending_runtime_changes().duplicate(true)
+	check(record.reload_pending and record.stale and record.source_tokens.is_empty(), "reload starts unverified without session tokens")
+	check(HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and not record.stale and record.sources_current(), "identical saved input and output verify without recook")
+	check(record.revision == revision and StrataContributions.contribution_digest(record) == output_digest and terrain.pending_runtime_changes() == dirty_before, "verification changes no samples, revision or pending runtime edits")
+	var reads: Dictionary = StrataContributions._reads.get(StrataContributions._owner_key(layer), {})
+	check(reads.has(key) and reads[key].size() == 1 and reads[key][0].get_ref() == source, "verification restores committed dependency read set")
+	graph.points[0] = Vector3(1, 0, 0)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "verified-session fast path still rejects changed graph payload")
+	graph.points[0] = Vector3.ZERO
+	layer.contribution_rules.height.merge = "max"
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "verified-session fast path still checks target contract")
+	layer.contribution_rules.height.merge = "min"
+	source.data.set_sample(&"height", Vector2i.ZERO, 6.0)
+	check(not record.sources_current() and not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "rebound tokens detect subsequent source edits")
+	source.data.set_sample(&"height", Vector2i.ZERO, 4.0)
+	record = load_proof(layer, key, saved)
+	graph.points[0] = Vector3(1, 0, 0)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and record.stale, "offline guide edits retain stale cached output")
+	graph.points[0] = Vector3.ZERO
+	graph.point_attribs = {"width": PackedFloat32Array([1.0, 2.0])}
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "offline graph attributes are part of proof")
+	graph.point_attribs = {}
+	scene.remove_child(graph)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "missing graph input fails closed")
+	scene.add_child(graph)
+	host.parm_stash = PackedByteArray([1, 2])
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "offline parameters are part of proof")
+	host.parm_stash = PackedByteArray()
+	file = FileAccess.open(definition, FileAccess.WRITE); file.store_string("saved definition v2"); file.close()
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "offline definition bytes are part of proof")
+	file = FileAccess.open(definition, FileAccess.WRITE); file.store_string("saved definition v1"); file.close()
+	source.data.set_sample(&"height", Vector2i.ZERO, 9.0)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and record.stale, "offline terrain samples reject even with unchanged saved paths")
+	source.data.set_sample(&"height", Vector2i.ZERO, 4.0)
+	record.data.set_sample(&"height", Vector2i.ZERO, -99.0)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and record.data.get_sample(&"height", Vector2i.ZERO) == -99.0, "finite altered cached samples fail output proof without mutation")
+	record = load_proof(layer, key, saved)
+	layer.contribution_rules.height.merge = "max"
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "changed target rules fail proof")
+	layer.contribution_rules.height.merge = "min"
+	StrataContributions.mark_stale(layer, key, "Explicit producer invalidation")
+	check(not record.reload_pending and not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "explicit invalidation cannot be overridden by reload proof")
+	record = load_proof(layer, key, saved)
+	var valid_receipt := record.reload_receipt.duplicate(true)
+	for name in ["version", "target", "output"]:
+		record.reload_receipt[name] = {"invalid": true}
+		check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and record.stale, "malformed receipt %s fails without a script error" % name)
+		record.reload_receipt = valid_receipt.duplicate(true)
+	record.reload_receipt["evidence"] = "corrupt scalar"
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and record.stale, "malformed receipt evidence fails without a script error")
+	record.reload_receipt["evidence"] = {"producer": "corrupt nested scalar", "sources": false}
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and record.stale, "malformed nested receipt values fail without a script error")
+	record.reload_receipt = {}
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and record.stale, "legacy cache without receipt requires recook")
+	record = load_proof(layer, key, saved)
+	var pending := StrataContributions.begin(host, key, [layer], [])
+	check(pending.ok and not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "verification cannot override a pending cook")
+	StrataContributions.reject(pending, "fixture cancelled")
+	record = load_proof(layer, key, saved)
+	record.producer_path = NodePath("../../MissingProducer")
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok or StrataContributions.producer_of(layer, record) == host, "orphan resolution uses unique saved identity, never guesses")
+	host.remove_meta(HEGoStrataOutput.CONTRIBUTOR_META)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "orphan with no identity holder cannot be verified")
+	host.set_meta(HEGoStrataOutput.CONTRIBUTOR_META, key)
+	var twin := host.duplicate() as HEGoNode3D; scene.add_child(twin)
+	record = load_proof(layer, key, saved)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "duplicate producer identity refuses cached reuse")
+	twin.free()
+	layer.contributions = {}
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "missing contribution fails closed")
+	check(not HEGoStrataOutput.prepare_cached_contribution(host, {}, "user://absent_definition_for_proof.hda").ok, "missing definition fails closed")
+	scene.free()
+	DirAccess.remove_absolute(saved); DirAccess.remove_absolute(definition)

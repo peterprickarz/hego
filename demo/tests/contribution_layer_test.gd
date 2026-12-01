@@ -82,6 +82,7 @@ func _run() -> void:
 	await compact_snapshots(scene)
 	await atomic_targets(scene)
 	await dependency_registry(scene)
+	await reload_dependencies(scene)
 	current_scene = null
 	scene.free()
 	print("CONTRIBUTION checks=%d failures=%d" % [checks, failures])
@@ -693,3 +694,36 @@ func signed_lattice_axes() -> void:
 	var rejected := StrataContributions.build(layer, "angled", [angled])
 	check(not rejected.ok and String(rejected.message).contains("1.000000 m axis-aligned"), "off-axis grids stay rejected with a formatted diagnostic")
 	layer.free()
+
+
+## Persisted verification rebuilds the same dependency graph as a cook, without overwriting
+## pending reads, introducing cycles or publishing another revision.
+func reload_dependencies(scene: Node3D) -> void:
+	var built := make_terrain(scene, 32.0)
+	var terrain: StrataTerrain3D = built.terrain
+	var rivers: StrataLayer = built.rivers
+	var generated := StrataLayer.new(); generated.name = "ReloadInput"; generated.procedural = true; terrain.add_child(generated)
+	var producer := Node3D.new(); producer.name = "ReloadRiver"; scene.add_child(producer)
+	var upstream := Node3D.new(); upstream.name = "ReloadUpstream"; scene.add_child(upstream)
+	await process_frame
+	var source := StrataProcedural.create_snapshot(generated, "raw", {"channels": ["height"]})
+	var evidence := {"verified_by_fixture": "unchanged source bytes"}
+	check(contribute(producer, rivers, river(Rect2i(2, 2, 4, 4), -1.0), [source], {"reload_evidence": evidence}).ok, "receipt-bearing contribution commits with normal dependency checks")
+	var key := String(producer.name)
+	var record: StrataContribution = rivers.contributions[key]
+	var digest := StrataContributions.contribution_digest(record)
+	var revision := record.revision
+	StrataContributions.loaded(rivers)
+	var owner := StrataContributions._owner_key(rivers)
+	StrataContributions._reads.erase(owner); StrataProcedural._reads.erase(owner); StrataProcedural._owners.erase(rivers.get_instance_id())
+	var river_input := StrataProcedural.create_snapshot(rivers, "raw", {"channels": ["height"]})
+	check(StrataProcedural.begin_transaction(upstream, "reload_upstream", [{"layer": generated}], [river_input]).ok, "fixture installs the reverse dependency before restored reads are known")
+	var before_reads := StrataProcedural._reads.duplicate(true)
+	var refused := StrataContributions.revalidate_loaded(producer, rivers, key, [source], evidence)
+	check(not refused.ok and String(refused.message).contains("cycle") and record.stale and record.reload_pending, "reload verification rejects a cycle and remains unverified")
+	check(StrataProcedural._reads == before_reads and record.source_tokens.is_empty() and record.revision == revision and StrataContributions.contribution_digest(record) == digest, "failed verification changes neither graph, tokens nor output")
+	check(StrataProcedural.begin_transaction(upstream, "reload_upstream", [{"layer": generated}], []).ok, "fixture removes the reverse dependency")
+	check(StrataContributions.revalidate_loaded(producer, rivers, key, [source], evidence).ok and record.sources_current(), "acyclic verified reload restores source tokens")
+	river_input = StrataProcedural.create_snapshot(rivers, "raw", {"channels": ["height"]})
+	check(not StrataProcedural.begin_transaction(upstream, "reload_upstream", [{"layer": generated}], [river_input]).ok, "restored contribution reads prevent a future producer cycle")
+	terrain.free(); producer.free(); upstream.free()

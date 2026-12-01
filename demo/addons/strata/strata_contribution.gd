@@ -28,12 +28,17 @@ const FORMAT_VERSION := 1
 ## Value offset per channel added during the merge: a Replace height channel's plane datum
 ## (the field's sample_origin.y), 0 elsewhere.
 @export var datums: Dictionary = {}
+## Optional producer-supplied reload evidence, sealed with target and output digests at commit.
+## Missing evidence keeps a loaded contribution stale until recooked.
+@export var reload_receipt: Dictionary = {}
 @export var data: StrataLayerData = StrataLayerData.new()
 
 ## Runtime only: revision tokens of the inputs this contribution was cooked from, and whether it
-## is out of date (always true after loading, until its producer cooks again).
+## is out of date (true after loading until recooked or explicitly verified).
 var source_tokens: Array[Dictionary] = []
 var stale := true
+## Only a newly loaded cache may be verified without cooking. Actual invalidation closes this gate.
+var reload_pending := false
 var status := ""
 ## Runtime only: the revision last written to (or read from) the storage directory, -1 when
 ## none; [StrataStorage] writes a contribution only when this differs from [member revision].
@@ -47,7 +52,7 @@ func _init() -> void:
 	resource_local_to_scene = true
 
 func _validate_property(property: Dictionary) -> void:
-	if property.name in ["format_version", "key", "revision", "producer_path", "producer_signature", "datums", "data"]:
+	if property.name in ["format_version", "key", "revision", "producer_path", "producer_signature", "datums", "data", "reload_receipt"]:
 		property.usage |= PROPERTY_USAGE_READ_ONLY
 
 func get_channel_names() -> PackedStringArray:
