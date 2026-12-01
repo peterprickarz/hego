@@ -227,6 +227,9 @@ var _region_table_texture: ImageTexture
 # slot of the regions bound at far_level; _regions the CPU data of every bound region.
 var _far_layers: Dictionary = {}
 var _far_arrays: Dictionary = {}
+## Runtime data configure_runtime bound and the bake revision shown (see is_runtime_current).
+var _runtime_data: StrataRuntimeData
+var _runtime_revision := -1
 var _coarse_textures: Dictionary = {}
 var _coarse_images: Dictionary = {}
 var _coarse_extrema: Dictionary = {}
@@ -287,7 +290,70 @@ func configure(source: StrataTerrain3D, materials: Array[StrataMaterial], height
 ## (data.coarse_level, data.coarse_maps: map name -> PackedByteArray in the map's format) are
 ## bound and the regions are supplied afterwards with set_region_level(), normally by a
 ## StrataRegionStreamer. Slot counts are capped at the number of regions.
+## Configures the renderer from published runtime [param data]. Without [param residency] every
+## region is bound at level 0 (Phase A); the renderer then follows local updates of that data
+## itself: when [param source] emits runtime_regions_updated (StrataTerrain3D local publication)
+## for the data it shows, the updated regions are rebound and the coarse maps updated locally.
+## With a residency a StrataRegionStreamer drives the renderer and refreshes it the same way.
+## [method is_runtime_current] tells whether the renderer shows the data's current bake revision.
 func configure_runtime(source: Node3D, data: StrataRuntimeData, materials: Array[StrataMaterial], residency: Dictionary = {}) -> bool:
+	if not _configure_runtime_regions(source, data, materials, residency): return false
+	_runtime_data = data
+	_runtime_revision = data.bake_revision
+	if source.has_signal(&"runtime_regions_updated") and not source.is_connected(&"runtime_regions_updated", _on_runtime_regions):
+		source.connect(&"runtime_regions_updated", _on_runtime_regions)
+	return true
+
+## Whether this renderer was configured from runtime data and shows that data's current bake
+## revision: false after a local update it could not apply (or one a streamer has not applied).
+## Callers that report gameplay as fresh check it.
+func is_runtime_current() -> bool:
+	return _runtime_data != null and _runtime_revision == _runtime_data.bake_revision
+
+## The runtime data configure_runtime bound (null for authoring or region configurations).
+func get_runtime_data() -> StrataRuntimeData:
+	return _runtime_data
+
+## Records that the regions and coarse maps of the bound runtime data's [param revision] are
+## shown (a streamer calls it after refreshing this renderer).
+func mark_runtime_revision(revision: int) -> void:
+	if _runtime_data != null: _runtime_revision = revision
+
+func _on_runtime_regions(regions: Array, _areas: Array, coarse_changed: bool) -> void:
+	if _runtime_data == null or not is_instance_valid(_source) or _source.get(&"runtime_data") != _runtime_data: return
+	# A residency (streamer) layout is refreshed by its StrataRegionStreamer.
+	if bool(_residency.get("active", false)): return
+	var refreshed := refresh_runtime_regions(regions, coarse_changed)
+	if not refreshed.ok: push_warning("StrataRenderer: local runtime update not shown: " + String(refreshed.message))
+
+## Rebinds [param regions] of the bound runtime data that this renderer holds and, with
+## [param coarse_changed], updates its coarse maps over those regions only (see
+## [method update_coarse_maps]). On success the renderer is current for the data's revision;
+## on failure some regions may already be rebound, and [method is_runtime_current] stays false.
+func refresh_runtime_regions(regions: Array, coarse_changed: bool) -> Dictionary:
+	if _runtime_data == null: return {"ok": false, "message": "The renderer was not configured from runtime data"}
+	var rebound := 0
+	for xy: Vector2i in regions:
+		if not _regions.has(xy): continue
+		var level := region_level(xy)
+		var region := _runtime_data.get_region(xy, level)
+		if region == null or not _bind_region(xy, region, level):
+			return {"ok": false, "message": "Region %s could not be rebound" % xy, "rebound": rebound}
+		rebound += 1
+	if coarse_changed and not _coarse_images.is_empty():
+		var images := {}
+		for name in _coarse_images:
+			var image := _runtime_data.coarse_image(name)
+			if image == null: return {"ok": false, "message": "Coarse map %s is unavailable" % name, "rebound": rebound}
+			images[name] = image
+		var areas: Array[Rect2] = []
+		for xy: Vector2i in regions: areas.append(StrataRegions.region_bounds(_region_spec, xy))
+		if not update_coarse_maps(_runtime_data.coarse_level, images, areas):
+			return {"ok": false, "message": "The coarse maps could not be updated", "rebound": rebound}
+	_runtime_revision = _runtime_data.bake_revision
+	return {"ok": true, "message": "", "rebound": rebound}
+
+func _configure_runtime_regions(source: Node3D, data: StrataRuntimeData, materials: Array[StrataMaterial], residency: Dictionary = {}) -> bool:
 	if data == null or not data.validate().get("ok", false) or not data.is_resident(): return false
 	if render_settings == null: render_settings = data.get("render_settings") if data.get("render_settings") != null else StrataRenderSettings.new()
 	var regions := {}
@@ -342,7 +408,10 @@ func configure_regions(source: Node3D, materials: Array[StrataMaterial], spec: D
 	var input := _region_input(spec, regions, materials.size(), residency)
 	if input.is_empty(): return false
 	if render_settings == null: render_settings = source.render_settings if source is StrataTerrain3D else StrataRenderSettings.new()
-	return _configure(source, materials, float(spec.spacing), {}, spec.bounds, not source is StrataTerrain3D, input)
+	if not _configure(source, materials, float(spec.spacing), {}, spec.bounds, not source is StrataTerrain3D, input): return false
+	# A new configuration shows no runtime data until configure_runtime says so.
+	_runtime_data = null
+	return true
 
 ## The spec cut down to the maps the shader reads and the region set, with the material ids
 ## checked against the pool size, or {} after a warning.
@@ -475,6 +544,11 @@ func _configure(source: Node3D, materials: Array[StrataMaterial], height_spacing
 		_bind_region_uniforms()
 		_update_material_settings()
 		return false
+	var old_source: Node = previous.source
+	if is_instance_valid(old_source) and old_source.has_signal(&"runtime_regions_updated") and old_source.is_connected(&"runtime_regions_updated", _on_runtime_regions):
+		old_source.disconnect(&"runtime_regions_updated", _on_runtime_regions)
+	_runtime_data = null
+	_runtime_revision = -1
 	if not _runtime_mode:
 		_owns_preview_disable = _owns_preview_disable or (_source as StrataTerrain3D).is_preview_enabled()
 		(_source as StrataTerrain3D).set_preview_enabled(false)
@@ -2519,12 +2593,14 @@ func _update_residency_stats() -> void:
 ## computed here once. False, with nothing changed, if any image is missing, mis-sized or in
 ## the wrong format.
 func set_coarse_maps(coarse_level: int, images: Dictionary) -> bool:
-	_invalidate_surface_cache()
 	if _region_spec.is_empty(): return false
 	var problem := _coarse_problem(_region_spec, coarse_level, images)
 	if not problem.is_empty():
 		push_warning("Coarse maps rejected, previous maps retained: " + problem)
 		return false
+	# New textures (new RIDs) for possibly new contents everywhere: every cached page re-reads.
+	_invalidate_surface_cache()
+	_stats.coarse_replacements = int(_stats.get("coarse_replacements", 0)) + 1
 	var coarse := _build_coarse(_region_spec, coarse_level, images)
 	var was_active := _refinement_zone_active()
 	_coarse_textures = coarse.textures
@@ -2537,6 +2613,96 @@ func set_coarse_maps(coarse_level: int, images: Dictionary) -> bool:
 	if was_active != _refinement_zone_active(): _invalidate_geometry_lod()
 	for instance: MeshInstance3D in _patches.values(): _update_patch_bounds(instance)
 	_update_residency_stats()
+	return true
+
+## Takes the coarse maps of [param images] only inside [param areas] (terrain-local Rect2s, any
+## number, disjoint or not): the texels there (grown by one texel for bilinear reach) are copied
+## into the renderer's own coarse images, the existing coarse textures are re-uploaded in place
+## (same textures, so shader and surface-cache bindings stay valid) and only the surface-cache
+## pages over those areas, the coarse height extrema of the regions they touch and the bounds of
+## the patches over them are refreshed. Untouched resident cache pages keep their content.
+## Requires the coarse layout the renderer already holds: the same [param coarse_level] and, per
+## shader map, an image of the current size and format. Everything is validated first (finite
+## heights inside the areas); false changes nothing. Use [method set_coarse_maps] for a new
+## layout, which replaces every texture and invalidates the whole cache. When the snapped height
+## range the surface cache encodes changes, the cache still invalidates every page (its encoding
+## changed); otherwise nothing global happens.
+func update_coarse_maps(coarse_level: int, images: Dictionary, areas: Array) -> bool:
+	if _region_spec.is_empty() or _coarse_images.is_empty(): return false
+	for value in areas:
+		if not value is Rect2: return false
+		var area: Rect2 = value
+		if not area.position.is_finite() or not area.size.is_finite() or not area.end.is_finite() or area.size.x < 0.0 or area.size.y < 0.0: return false
+	if coarse_level != int(_residency.get("coarse_level", -1)):
+		push_warning("Coarse update rejected, previous maps retained: coarse level %d differs from the bound level %d" % [coarse_level, int(_residency.get("coarse_level", -1))])
+		return false
+	var spec := _region_spec
+	var rects := {}
+	for name in _coarse_images:
+		var own: Image = _coarse_images[name]
+		var image := images.get(name) as Image
+		if image == null or image.get_size() != own.get_size() or image.get_format() != own.get_format() or image.is_compressed() or image.has_mipmaps():
+			push_warning("Coarse update rejected, previous maps retained: %s does not match the bound coarse layout" % name)
+			return false
+		var window := StrataRegions.coarse_window(spec, spec.maps[name], coarse_level)
+		var step := float(window.step)
+		var list: Array[Rect2i] = []
+		for area: Rect2 in areas:
+			var extent := Rect2(window.origin, Vector2(own.get_size() - Vector2i.ONE) * step).grow(step)
+			if not extent.intersects(area, true): continue
+			var bounded := area.intersection(extent)
+			var begin := Vector2i(((bounded.position - (window.origin as Vector2)) / step).floor()) - Vector2i.ONE
+			var end := Vector2i(((bounded.end - (window.origin as Vector2)) / step).ceil()) + Vector2i(2, 2)
+			var rect := Rect2i(begin, end - begin).intersection(Rect2i(Vector2i.ZERO, own.get_size()))
+			if rect.has_area(): list.append(rect)
+		rects[name] = list
+	for rect: Rect2i in rects.get(StrataRegions.MAP_HEIGHT, []):
+		if not bool(StrataLayerData.validate_dense(images[StrataRegions.MAP_HEIGHT].get_region(rect)).get("ok", false)):
+			push_warning("Coarse update rejected, previous maps retained: non-finite coarse heights in %s" % rect)
+			return false
+	var touched := false
+	for name in _coarse_images:
+		var own: Image = _coarse_images[name]
+		for rect: Rect2i in rects[name]:
+			own.blit_rect(images[name], rect, rect.position)
+			touched = true
+		if not (rects[name] as Array).is_empty(): (_coarse_textures[name] as ImageTexture).update(own)
+	if not touched: return true
+	var was_active := _refinement_zone_active()
+	# Coarse height extrema of the regions the areas touch, then the overall range.
+	var description: Dictionary = spec.maps[StrataRegions.MAP_HEIGHT]
+	var height: Image = _coarse_images[StrataRegions.MAP_HEIGHT]
+	var regions := {}
+	for area: Rect2 in areas:
+		if area.position.is_finite() and area.size.is_finite():
+			for xy in StrataRegions.regions_touching(spec, area.grow(StrataRegions.texel_step(spec, description, coarse_level)), description): regions[xy] = true
+	for xy: Vector2i in regions:
+		var placement := StrataRegions.coarse_placement(spec, xy, description, coarse_level)
+		var side: int = (placement.source as Rect2i).size.x
+		var core := Rect2i(placement.destination, Vector2i(side, side)).intersection(Rect2i(Vector2i.ZERO, height.get_size()))
+		var extrema: Dictionary = StrataLayerData.validate_dense(height.get_region(core)) if core.has_area() else {}
+		if extrema.get("ok", false): _coarse_extrema[xy] = Vector2(float(extrema.min), float(extrema.max))
+	var low := INF; var high := -INF
+	for value: Vector2 in _coarse_extrema.values():
+		low = minf(low, value.x); high = maxf(high, value.y)
+	_coarse_range = Vector2(low, high)
+	_refresh_height_extrema()
+	if _coarse_images.has(StrataRegions.MAP_HOLES):
+		var holes: Image = _coarse_images[StrataRegions.MAP_HOLES]
+		_coarse_holes = holes.get_data().count(0) != holes.get_data_size()
+		_apply_hole_presence()
+	for area: Rect2 in areas:
+		if area.position.is_finite() and area.size.is_finite():
+			_invalidate_surface_cache(area.grow(StrataRegions.texel_step(spec, description, coarse_level) * 2.0))
+	if was_active != _refinement_zone_active(): _invalidate_geometry_lod()
+	for instance: MeshInstance3D in _patches.values():
+		var bounds: Rect2 = instance.get_meta("terrain_patch_bounds", Rect2())
+		for area: Rect2 in areas:
+			if bounds.intersects(area.grow(StrataRegions.texel_step(spec, description, coarse_level) * 2.0), true):
+				_update_patch_bounds(instance)
+				break
+	_stats.coarse_local_updates = int(_stats.get("coarse_local_updates", 0)) + 1
+	_stats.last_coarse_update_areas = areas.size()
 	return true
 
 ## Samples per axis the regions imply for a sample map (the lattice over the terrain bounds).
@@ -2619,6 +2785,10 @@ func _refresh_hole_presence(xy: Variant = null) -> void:
 		_coarse_holes = coarse != null and coarse.get_data().count(0) != coarse.get_data_size()
 	elif _region_has_holes(_regions.get(xy)): _hole_regions[xy] = true
 	else: _hole_regions.erase(xy)
+	_apply_hole_presence()
+
+## Sets has_holes from the region scan and the coarse hole flag already gathered.
+func _apply_hole_presence() -> void:
 	var present: bool = _holes_enabled and _region_spec.get("maps", {}).has(StrataRegions.MAP_HOLES) and (not _hole_regions.is_empty() or _coarse_holes)
 	if _shader_material != null: _shader_material.set_shader_parameter("has_holes", present)
 	if present == _holes_present: return

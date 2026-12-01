@@ -126,6 +126,11 @@ var _progress := false
 var _fresh_count := 0
 var _total_count := 0
 var _coarse_dirty := false
+# Areas whose coarse texels were patched since the last upload, and whether a whole coarse class
+# was recomposed (then the whole set is uploaded).
+var _coarse_dirty_areas: Array[Rect2] = []
+var _coarse_full := false
+var _coarse_local_uploads := 0
 var _coarse_next_ms := 0
 # Set by can_patch_region() just before a dab: which classes matched the stack then, so the
 # dab's own rectangle is all that can have changed in them.
@@ -708,6 +713,7 @@ func _apply_task(task: Dictionary) -> bool:
 			_coarse_composed += gens.size()
 			if _renderer_bound and is_instance_valid(renderer) and _stale(_gens_coarse).is_empty():
 				_coarse_dirty = true
+				_coarse_full = true
 				_flush_coarse(true)
 		"near":
 			_region_compositions += 1
@@ -904,6 +910,8 @@ func _install() -> bool:
 		return false
 	_renderer_bound = true
 	_coarse_dirty = false
+	_coarse_dirty_areas = []
+	_coarse_full = false
 	_bound.clear()
 	_progress = true
 	return true
@@ -1129,10 +1137,20 @@ func _flush_coarse(force: bool) -> void:
 	if not force and now < _coarse_next_ms: return
 	if not is_instance_valid(renderer) or not _renderer_bound or not _stale(_gens_coarse).is_empty():
 		_coarse_dirty = false
+		_coarse_dirty_areas = []
 		return
 	_coarse_dirty = false
 	_coarse_next_ms = now + coarse_upload_ms
 	_coarse_uploads += 1
+	var areas := _coarse_dirty_areas
+	var full := _coarse_full or areas.is_empty()
+	_coarse_dirty_areas = []
+	_coarse_full = false
+	# Patched texels go up locally (only the cache pages over them refresh); a recomposed coarse
+	# class, or a renderer without the local path, replaces the whole set.
+	if not full and renderer.has_method("update_coarse_maps") and renderer.update_coarse_maps(_coarse_level, _coarse, areas):
+		_coarse_local_uploads += 1
+		return
 	if not renderer.set_coarse_maps(_coarse_level, _coarse):
 		push_warning("Strata preview: the renderer rejected the coarse maps; refreshing.")
 		_signatures.clear()
@@ -1392,6 +1410,7 @@ func _patch_coarse(cls: String, area: Rect2) -> bool:
 		if target == null: return false
 		target.blit_rect(image, Rect2i(Vector2i.ZERO, image.get_size()), rect.position)
 	_coarse_dirty = true
+	_coarse_dirty_areas.append(area)
 	set_process(true)
 	_flush_coarse(false)
 	return true
@@ -1454,7 +1473,7 @@ func _refresh_channel_area(area: Rect2) -> bool:
 func get_stats() -> Dictionary:
 	return {"full_compiles": _compile_count, "region_compiles": _region_count, "area_refreshes": _area_refreshes, "last_area_count": _last_area_count, "material_compositions": _material_compositions, "material_regions": _material_regions, "region_compositions": _region_compositions, "regions": _regions.size(), "last_patch_ms": _last_patch_ms, "status": status,
 		"tiered": _tiered, "near_bound": _count_bound(0) if _tiered else (_regions.size() if _renderer_bound else 0), "far_bound": _count_bound(1) if _tiered else 0, "far_cached": _far.size(),
-		"near_composed": _near_composed, "far_composed": _far_composed, "coarse_composed": _coarse_composed, "coarse_uploads": _coarse_uploads, "far_patches": _far_patches, "pending_tasks": _flight.size(), "coarse_level": _coarse_level}
+		"near_composed": _near_composed, "far_composed": _far_composed, "coarse_composed": _coarse_composed, "coarse_uploads": _coarse_uploads, "coarse_local_uploads": _coarse_local_uploads, "far_patches": _far_patches, "pending_tasks": _flight.size(), "coarse_level": _coarse_level}
 
 ## The composed level-0 region at a grid index, or null (the cache the renderer shows; a
 ## tiered terrain caches only its near regions and a few recently used ones).

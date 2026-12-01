@@ -666,9 +666,24 @@ static func update_regions(terrain: StrataTerrain3D, areas: Array, options: Dict
 	var notify_started := Time.get_ticks_usec()
 	terrain.runtime_regions_published(xys, areas, not coarse_bytes.is_empty(), options.get("claim_layers", []))
 	report.followers_ms = (Time.get_ticks_usec() - notify_started) / 1000.0
+	# Renderers showing this bake that did not take the update (detectable, never silent).
+	report.stale_renderers = _stale_renderers(terrain, data)
 	report.stale = terrain.is_runtime_bake_stale()
 	report.total_ms = (Time.get_ticks_usec() - started) / 1000.0
 	return {"ok": true, "message": "Recomposed %d of %d regions" % [xys.size(), grid.x * grid.y], "report": report}
+
+## Names of the renderers under [param terrain] (two levels deep) configured from [param data]
+## whose shown bake revision is not the data's.
+static func _stale_renderers(terrain: Node, data: StrataRuntimeData) -> PackedStringArray:
+	var stale := PackedStringArray()
+	var nodes: Array[Node] = []
+	for child in terrain.get_children():
+		nodes.append(child)
+		nodes.append_array(child.get_children())
+	for node in nodes:
+		if node.has_method(&"is_runtime_current") and node.has_method(&"get_runtime_data") and node.call(&"get_runtime_data") == data and not node.call(&"is_runtime_current"):
+			stale.append(String(terrain.get_path_to(node)))
+	return stale
 
 ## Regions of [param spec] whose maps can sample a point within [param areas]: each area grown by
 ## (apron + 1) texels of the coarsest map scale (normals and cell masks read the apron and one

@@ -652,6 +652,12 @@ func tiered_gpu() -> void:
 	dab(scene, StrataRegions.region_bounds(spec, near_xy).get_center(), 5.0, 0.8, "raise", &"height")
 	var fresh_after := StrataRegions.compose_region(terrain, null, near_xy, spec)
 	check(renderer.get_region(near_xy).get_image("height").get_data() == fresh_after.region.get_image("height").get_data(), "a near dab patches the renderer")
+	# The dab's coarse texels go up through the local path: the coarse texture is updated in place.
+	var coarse_texture: Texture2D = renderer._coarse_textures.get("height")
+	var replacements := int(renderer.get_stats().get("coarse_replacements", 0))
+	bridge.flush_coarse()
+	check(int(bridge.get_stats().get("coarse_local_uploads", 0)) >= 1 and int(renderer.get_stats().get("coarse_replacements", 0)) == replacements and renderer._coarse_textures.get("height") == coarse_texture, "a dab uploads the coarse maps locally, without replacing them")
+	check((renderer._coarse_images["height"] as Image).get_data() == (bridge.get_coarse_maps()["height"] as Image).get_data(), "the renderer's coarse heights equal the preview cache after the local upload")
 	camera.position = Vector3(109.0, camera.position.y, 97.0)
 	await process_frame
 	check(await wait_idle(bridge), "the camera move re-tiers on the GPU renderer")

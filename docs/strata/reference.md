@@ -157,12 +157,15 @@ Followers react to `StrataTerrain3D.runtime_regions_updated(regions, areas, coar
 
 | Follower | Refresh |
 | --- | --- |
-| `StrataRegionStreamer` | rebinds the updated regions it holds into their slots and replaces the coarse maps; a threaded load of an old file is discarded and loaded again |
+| `StrataRegionStreamer` | rebinds updated resident regions into their existing slots and patches affected coarse texels; a threaded load of an old file is discarded and loaded again |
 | `StrataCollision` | rebuilds only the resident chunks over the updated regions (new shapes built before any is swapped) |
 | `StrataNavigation` | rebakes only the resident tiles over them; tracked navigation releases them and its next tracking step bakes them again |
 
-A `StrataRenderer` configured from runtime data without a streamer is not refreshed; bind
-regions through a streamer.
+A `StrataRenderer` configured directly from runtime data follows the same update signal. Both
+paths preserve unrelated surface-cache pages and texture bindings. Coarse textures upload in
+place, with only intersecting surface pages and patch bounds invalidated. A height-encoding
+range change still requires a global surface-cache refresh. Renderers which missed or failed
+an update remain stale and appear in the update report; reconfigure them to recover.
 
 ## Layer and terrain state
 

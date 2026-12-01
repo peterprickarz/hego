@@ -418,15 +418,19 @@ static func _apply(key: String, changes: Array, verb: String, fresh: bool = fals
 		if next != null: after[key] = next
 		else: after.erase(key)
 		var channels := {}
-		var bounds := Rect2i()
+		# The owned index rectangle of the old and of the new contribution, kept apart so a moved
+		# contribution reports two small places, never one rectangle spanning both.
+		var bounds: Array[Rect2i] = []
 		for source: StrataContribution in [previous, next]:
 			if source == null: continue
+			var source_bounds := Rect2i()
 			for name in source.get_channel_names():
 				if not channels.has(name): channels[name] = {}
 				for tile in source.owned_tiles(StringName(name)): channels[name][tile] = true
 				# Scans only this contributor's own tiles.
 				var owned := source.data.get_owned_rect(StringName(name))
-				bounds = owned if not bounds.has_area() else bounds.merge(owned)
+				source_bounds = owned if not source_bounds.has_area() else source_bounds.merge(owned)
+			if source_bounds.has_area(): bounds.append(source_bounds)
 		plans.append({"layer": layer, "before": layer.contributions, "after": after, "channels": channels, "bounds": bounds})
 	# Worker tasks of the editor preview read the live merged data; finish them first.
 	var previews := {}
@@ -553,13 +557,16 @@ static func _new_field(layer: StrataLayer, channel: String) -> StrataFieldData:
 	return field
 
 
-## Terrain-local areas a change touched: one per changed tile of [param changed]
-## ({channel: Array[Vector2i]}), grown by one lattice step and clipped to [param bounds] (the
-## index rectangle the old and new contribution own, so a small contribution never reports its
-## whole tile).
-static func changed_areas(layer: StrataLayer, changed: Dictionary, bounds: Rect2i) -> Array[Rect2]:
+## Terrain-local areas a change touched: for each changed tile of [param changed]
+## ({channel: Array[Vector2i]}), the tile grown by one lattice step and clipped to each of
+## [param bounds] (the index rectangles the old and the new contribution own), so a small or
+## moved contribution reports only the places it was and is, never its whole tiles or a
+## rectangle spanning both places. Without bounds the grown tiles are reported.
+static func changed_areas(layer: StrataLayer, changed: Dictionary, bounds: Array[Rect2i]) -> Array[Rect2]:
 	var spacing := layer.contribution_spacing
-	var owned := Rect2(layer.contribution_origin + Vector2(bounds.position) * spacing, Vector2(bounds.size - Vector2i.ONE) * spacing).grow(spacing)
+	var owned: Array[Rect2] = []
+	for rect in bounds:
+		owned.append(Rect2(layer.contribution_origin + Vector2(rect.position) * spacing, Vector2(rect.size - Vector2i.ONE) * spacing).grow(spacing))
 	var areas: Array[Rect2] = []
 	var seen := {}
 	for name in changed:
@@ -567,8 +574,12 @@ static func changed_areas(layer: StrataLayer, changed: Dictionary, bounds: Rect2
 			if seen.has(tile): continue
 			seen[tile] = true
 			var area := tile_area(layer, tile)
-			if bounds.has_area(): area = area.intersection(owned)
-			if area.has_area(): areas.append(area)
+			if owned.is_empty():
+				areas.append(area)
+				continue
+			for clip in owned:
+				var part := area.intersection(clip)
+				if part.has_area(): areas.append(part)
 	return areas
 
 
