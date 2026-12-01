@@ -2,6 +2,7 @@ extends SceneTree
 ## Local runtime publication (StrataBake.update_regions, StrataTerrain3D.publish_runtime_changes):
 ## contribution commits recompose only the bake regions they reach. Headless; artificial
 ## fixtures only (a flat-ish manual base and rectangular contributions on an 8 x 8 region grid).
+## About 8 seconds on the Windows workstation (Godot 4.8 rc1, headless).
 ## Checks two distant changes, move and delete, untouched region objects and files, equality with a
 ## fresh full bake at every region (seams included), coarse maps and extrema, targeted collision
 ## and navigation refresh, streamer rebinding with a recording renderer, reload of the persisted
@@ -124,6 +125,8 @@ func _run() -> void:
 	await directory_bake(scene)
 	_wipe(STORAGE)
 	await embedded_bake(scene)
+	await retained_generations(scene)
+	await navigation_reach(scene)
 	current_scene = null
 	scene.free()
 	print("LOCAL_UPDATE checks=%d failures=%d" % [checks, failures])
@@ -217,10 +220,10 @@ func directory_bake(scene: Node3D) -> void:
 	# Delete A: its regions return to the base.
 	var removed := StrataContributions.remove(rivers, "RiverA")
 	check(removed.ok and terrain.last_runtime_update.get("ok", false) and equals_full_bake(terrain, data, "after the removal"), "removing a contribution restores the bake locally")
-	check(data.full_region_path(Vector2i(7, 7)) != far_file and FileAccess.file_exists(data.full_region_path(Vector2i(7, 7))) and not FileAccess.file_exists(far_file), "superseded region files are swept once the manifest moved on")
+	check(data.full_region_path(Vector2i(7, 7)) != far_file and FileAccess.file_exists(data.full_region_path(Vector2i(7, 7))) and FileAccess.file_exists(far_file), "superseded region files remain readable by other persisted manifests")
 
 	# Untouched regions keep their object, file and bytes throughout.
-	check(data.get_region(keep_xy) == keep_region and data.full_region_path(keep_xy) == keep_file and region_file_bytes(data, keep_xy) == keep_bytes and keep_file.get_file() == StrataRuntimeData.REGION_FILE % [keep_xy.x, keep_xy.y], "a region no change reached keeps its object, the full bake's file and its bytes")
+	check(data.get_region(keep_xy) == keep_region and data.full_region_path(keep_xy) == keep_file and region_file_bytes(data, keep_xy) == keep_bytes, "a region no change reached keeps its object, the full bake's file and its bytes")
 
 	# Unrelated edits keep the bake stale even though a later local update succeeds.
 	built.base.data.set_sample(&"height", Vector2i(64, 64), 30.0)
@@ -284,3 +287,112 @@ func embedded_bake(scene: Node3D) -> void:
 	check(equals_full_bake(terrain, data, "embedded"), "the embedded regions equal a full bake")
 	terrain.free()
 	a.free()
+
+## Small artificial storage fixture. Old manifests are checked from disk, without resource cache.
+func small_terrain(scene: Node3D, storage: String) -> StrataTerrain3D:
+	var built := make_terrain(scene, storage)
+	var terrain: StrataTerrain3D = built.terrain
+	terrain.base_bounds = Rect2(0, 0, 128, 128)
+	terrain.region_cells = 16
+	return terrain
+
+func retained_generations(scene: Node3D) -> void:
+	var folder := STORAGE + "_retention"
+	_wipe(folder)
+	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(folder))
+	var terrain := small_terrain(scene, "")
+	await process_frame
+	check(StrataBake.bake(terrain, {"region_directory": folder.path_join("regions"), "cell_masks": true}).ok, "directory bake without storage")
+	var data := terrain.runtime_data
+	var xy := Vector2i.ZERO
+	var original := data.full_region_path(xy)
+	var original_bytes := FileAccess.get_file_as_bytes(original)
+	var packed := PackedScene.new()
+	var scene_path := folder.path_join("original.tscn")
+	check(packed.pack(terrain) == OK and ResourceSaver.save(packed, scene_path) == OK, "a scene persists its inline directory manifest")
+	# A threaded request may be queued or already running; publication must never unlink its file.
+	data.clear_region_cache()
+	check(data.request_region(xy), "the original generation has a queued threaded reader")
+	var updated := terrain.update_runtime_regions([Rect2(0, 0, 4, 4)])
+	check(updated.ok and not updated.report.manifest_saved and FileAccess.get_file_as_bytes(original) == original_bytes, "an unsaved local update retains the scene's disk generation")
+	check(data._stale_loads.has(original), "the replaced generation's reader is drained as stale")
+	for frame in range(200):
+		data.poll_regions()
+		if data._stale_loads.is_empty(): break
+		await process_frame
+	check(data._stale_loads.is_empty() and FileAccess.file_exists(original), "stale readers complete while their files remain available")
+	var restored := (ResourceLoader.load(scene_path, "", ResourceLoader.CACHE_MODE_IGNORE) as PackedScene).instantiate() as StrataTerrain3D
+	check(restored.runtime_data.full_region_path(xy) == original and restored.runtime_data.get_region(xy) != null, "closing without saving leaves the original scene loadable")
+	restored.free()
+	terrain.storage_directory = folder.path_join("storage")
+	check(StrataStorage.save_runtime_data(terrain).ok, "the current directory generation is durably saved")
+	var storage_manifest := StrataStorage.runtime_data_path(terrain)
+	var prior_manifest := FileAccess.get_file_as_bytes(storage_manifest)
+	var prior_file := data.full_region_path(xy)
+	var prior_bytes := FileAccess.get_file_as_bytes(prior_file)
+	var independent_path := folder.path_join("independent.res")
+	check(StrataBake.save_runtime_scene(terrain, folder.path_join("independent.tscn"), {"embed_regions": false, "data_path": independent_path}).ok, "an independent export keeps its own external-region manifest")
+	var exported_path := folder.path_join("shared.res")
+	check(StrataBake.save_runtime_scene(terrain, folder.path_join("shared.tscn"), {"share_data": true, "data_path": exported_path}).ok, "a shared export takes over the runtime resource path")
+	check(terrain.update_runtime_regions([Rect2(0, 0, 4, 4)]).ok, "local update after saving a shared export")
+	for path in [storage_manifest, exported_path, independent_path]:
+		var saved := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRuntimeData
+		check(saved != null and saved.full_region_path(xy) == prior_file and saved.get_region(xy) != null, "a separately saved manifest still loads its own generation: " + path)
+	check(FileAccess.get_file_as_bytes(prior_file) == prior_bytes and FileAccess.get_file_as_bytes(storage_manifest) == prior_manifest, "shared-resource local updates leave prior persisted manifests and data unchanged")
+	# Publish locally to the owned manifest, then fail a full bake at the manifest write.
+	check(StrataStorage.save_runtime_data(terrain).ok, "local generation is saved back to storage")
+	prior_manifest = FileAccess.get_file_as_bytes(storage_manifest)
+	prior_file = data.full_region_path(xy)
+	prior_bytes = FileAccess.get_file_as_bytes(prior_file)
+	var blocker := ProjectSettings.globalize_path(storage_manifest.get_basename() + StrataStorage.TEMPORARY_SUFFIX)
+	DirAccess.make_dir_absolute(blocker)
+	var failed := StrataBake.bake(terrain, {"cell_masks": true})
+	check(not failed.ok and terrain.runtime_data == data and FileAccess.get_file_as_bytes(storage_manifest) == prior_manifest and FileAccess.get_file_as_bytes(prior_file) == prior_bytes, "a full bake manifest failure keeps the live and persisted local generation")
+	var after_failure := ResourceLoader.load(storage_manifest, "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRuntimeData
+	check(after_failure != null and after_failure.get_region(xy) != null, "the prior manifest reloads after a failed full publication")
+	DirAccess.remove_absolute(blocker)
+	check(StrataBake.bake(terrain, {"cell_masks": true}).ok and terrain.runtime_data != data and FileAccess.get_file_as_bytes(prior_file) == prior_bytes, "a later full bake succeeds and retains earlier local files")
+	var shared_again := ResourceLoader.load(exported_path, "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRuntimeData
+	check(shared_again != null and shared_again.get_region(xy) != null and FileAccess.get_file_as_bytes(original) == original_bytes, "full bakes retain external exports and the original scene generation")
+	# Embedded-to-directory conversion must have the same publication contract.
+	var current := terrain.runtime_data
+	var current_manifest := FileAccess.get_file_as_bytes(storage_manifest)
+	DirAccess.make_dir_absolute(blocker)
+	var embedded_failed := StrataBake.bake(terrain, {"region_directory": "", "cell_masks": true})
+	check(not embedded_failed.ok and terrain.runtime_data == current and FileAccess.get_file_as_bytes(storage_manifest) == current_manifest, "embedded-to-directory full publication also preserves the previous bake on failure")
+	DirAccess.remove_absolute(blocker)
+	check(StrataBake.bake(terrain, {"region_directory": "", "cell_masks": true}).ok and terrain.runtime_data.regions.is_empty() and not terrain.runtime_data.region_files.is_empty(), "embedded-to-directory publication succeeds with immutable region names")
+	check(FileAccess.get_file_as_bytes(prior_file) == prior_bytes, "embedded-to-directory conversion retains prior generations")
+	terrain.free()
+	_wipe(folder)
+
+func navigation_reach(scene: Node3D) -> void:
+	var terrain := small_terrain(scene, "")
+	await process_frame
+	check(StrataBake.bake(terrain, {"cell_masks": true}).ok, "small navigation fixture bakes")
+	var nav := StrataNavigation.new()
+	nav.auto_bake = false
+	nav.use_async = false
+	nav.tile_cells = 18
+	nav.agent_radius = 5.0
+	terrain.add_child(nav)
+	await process_frame
+	check(nav.bake_region(terrain.base_bounds).ok, "non-aligned navigation tiles bake")
+	var key := Vector2i(2, 1)
+	var before := (nav._tiles[key] as Node).get_instance_id() if nav._tiles.has(key) else 0
+	check(before != 0 and not nav.get_tile_cells(key).grow(1).intersects(Rect2i(16, 16, 17, 17)), "padding fixture lies outside the old one-cell refresh margin")
+	check(nav.refresh_runtime_regions([Vector2i(1, 1)]).ok and nav._tiles.has(key) and (nav._tiles[key] as Node).get_instance_id() != before, "actual bake padding invalidates the neighboring bulk tile")
+	var base := terrain.get_node("Base") as StrataLayer
+	var holes := Image.create(33, 33, false, Image.FORMAT_RF)
+	holes.fill(Color(1, 0, 0, 1))
+	base.data.patch_dense(&"hole", Vector2i.ZERO, holes)
+	check(terrain.update_runtime_regions([terrain.base_bounds]).ok and nav._tiles.is_empty() and not nav._bulk_keys.is_empty(), "fully blocked bulk area retains its requested empty tile keys")
+	holes.fill(Color(0, 0, 0, 1))
+	base.data.patch_dense(&"hole", Vector2i.ZERO, holes)
+	check(terrain.update_runtime_regions([terrain.base_bounds]).ok and nav._tiles.has(key), "a formerly empty bulk tile becomes walkable after local publication")
+	# Tracked tiles use the same padding, but are released for the next tracking step.
+	var target := Node3D.new(); scene.add_child(target)
+	nav.track_target = nav.get_path_to(target)
+	check(nav.refresh_runtime_regions([Vector2i(1, 1)]).ok and not nav._tiles.has(key), "actual bake padding also invalidates tracked navigation")
+	target.free()
+	terrain.free()

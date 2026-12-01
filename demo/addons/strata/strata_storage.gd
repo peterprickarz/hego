@@ -11,8 +11,8 @@ extends RefCounted
 ## <directory>/<layer>/contributions/manifest.json      a contribution layer's contributor set
 ## <directory>/<layer>/contributions/<key>_<hash>.res   one contributor's StrataContribution
 ## <directory>/runtime_data.res        the published bake's manifest (StrataRuntimeData)
-## <directory>/regions/region_<i>_<j>.res      one StrataRegionData per region of the bake (all levels)
-## <directory>/regions/region_<i>_<j>.lod.res  the same region from the manifest's lod_level up (see
+## <directory>/regions/region_<i>_<j>.<generation>.res      one StrataRegionData per region of the bake (all levels)
+## <directory>/regions/region_<i>_<j>.<generation>.lod.res  the same region from the manifest's lod_level up (see
 ##                                             StrataRegionData.first_level), for distant tiers
 ## [/codeblock]
 ## Layer names become snake_case file names. A procedural commit saves its fields here on its
@@ -35,7 +35,7 @@ const REGION_DIRECTORY := "regions"
 const TEMPORARY_SUFFIX := "~.res"
 const CONTRIBUTION_DIRECTORY := "contributions"
 const CONTRIBUTION_MANIFEST := "manifest.json"
-const CONTRIBUTION_FORMAT := 1
+const CONTRIBUTION_FORMAT := 2
 
 
 static func has_storage(terrain: StrataTerrain3D) -> bool:
@@ -163,60 +163,59 @@ static func save_procedural_fields(terrain: StrataTerrain3D, layer: StrataLayer)
 	return result
 
 
-## Saves the published bake: its regions to [code]regions/region_<i>_<j>.res[/code] and their
-## partial [code].lod.res[/code] files (all or nothing, files of regions the grid no longer has
-## removed afterwards), then the manifest to [code]runtime_data.res[/code]. The bake then
-## loads its regions lazily from that directory; with [param embed_regions] they stay inside
-## the manifest file instead (small terrains). A bake that already wrote its regions to the
-## directory (StrataBake option region_directory) holds none embedded: only the manifest is written.
-static func save_runtime_data(terrain: StrataTerrain3D, embed_regions: bool = false) -> Dictionary:
-	if not has_storage(terrain):
-		return _error("This terrain has no storage directory")
-	if terrain.runtime_data == null:
-		return _error("This terrain has no published bake to save")
+## Saves a runtime manifest after writing any embedded regions under immutable generation
+## names. Old region files are retained for other saved manifests/scenes and threaded readers.
+## [param source] permits publishing a new bake durably before the terrain switches to it.
+static func save_runtime_data(terrain: StrataTerrain3D, embed_regions: bool = false, source: StrataRuntimeData = null) -> Dictionary:
+	if not has_storage(terrain): return _error("This terrain has no storage directory")
+	var data := source if source != null else terrain.runtime_data
+	if data == null: return _error("This terrain has no published bake to save")
 	var made := _ensure_directory(directory(terrain))
-	if not made.ok:
-		return made
-	var data := terrain.runtime_data
-	# A manifest that does not validate (for example one loaded while its script was being
-	# edited) must never replace the saved bake.
+	if not made.ok: return made
 	var checked := data.validate()
-	if not checked.ok:
-		return _error("The published bake is invalid and was not saved: " + String(checked.message))
+	if not checked.ok: return _error("The published bake is invalid and was not saved: " + String(checked.message))
 	var saved: Array = []
+	var manifest := data
+	var converted := false
 	if not data.regions.is_empty() and not embed_regions:
+		manifest = data.duplicate_runtime(false)
+		if manifest == null: return _error("Could not copy the runtime manifest")
 		var folder := regions_directory(terrain)
 		made = _ensure_directory(folder)
-		if not made.ok:
-			return made
+		if not made.ok: return made
+		var token := Crypto.new().generate_random_bytes(16).hex_encode()
 		var entries: Array = []
-		var keep := {}
+		var files := {}
 		for xy in data.regions:
-			var path := folder.path_join(StrataRuntimeData.REGION_FILE % [xy.x, xy.y])
-			entries.append({"resource": data.regions[xy], "path": path})
-			keep[path.get_file()] = true
-			var lod: StrataRegionData = (data.regions[xy] as StrataRegionData).partial_copy(data.lod_level) if data.lod_level > 0 and data.lod_level < data.mip_levels else null
-			if lod != null:
-				var lod_path := folder.path_join(StrataRuntimeData.LOD_REGION_FILE % [xy.x, xy.y])
-				entries.append({"resource": lod, "path": lod_path})
-				keep[lod_path.get_file()] = true
+			var stem := "region_%d_%d.b%s" % [xy.x, xy.y, token]
+			files[xy] = stem
+			entries.append({"resource": manifest.regions[xy], "path": folder.path_join(stem + ".res")})
+			var lod: StrataRegionData = (manifest.regions[xy] as StrataRegionData).partial_copy(data.lod_level) if data.lod_level > 0 and data.lod_level < data.mip_levels else null
+			if lod != null: entries.append({"resource": lod, "path": folder.path_join(stem + ".lod.res")})
 		var written := _save_resources(entries)
 		if not written.ok:
+			for entry in entries: _remove_all(PackedStringArray([entry.path]))
 			return written
 		saved.append_array(written.saved)
-		for file in DirAccess.get_files_at(folder):
-			if file.begins_with("region_") and file.get_extension() == "res" and not keep.has(file):
-				DirAccess.remove_absolute(ProjectSettings.globalize_path(folder.path_join(file)))
-				saved.append("removed " + folder.path_join(file))
-		data.attach_region_directory(folder)
+		manifest.attach_region_directory(folder)
+		manifest.region_files = files
+		converted = true
 	elif embed_regions and data.regions.is_empty() and not data.region_directory.is_empty():
-		var all := data.load_all_regions()
-		if all.is_empty(): return _error("Could not load every region to embed it")
-		data.embed_regions(all)
-	var manifest := _save_resources([{"resource": data, "path": runtime_data_path(terrain)}])
-	if not manifest.ok:
-		return manifest
-	saved.append_array(manifest.saved)
+		manifest = data.duplicate_runtime(true)
+		if manifest == null: return _error("Could not load every region to embed it")
+		converted = true
+	var published := _save_resources([{"resource": manifest, "path": runtime_data_path(terrain)}])
+	if not published.ok:
+		_remove_all(PackedStringArray(saved))
+		return published
+	if converted:
+		if manifest.regions.is_empty():
+			data.attach_region_directory(manifest.region_directory)
+			data.region_files = manifest.region_files.duplicate()
+		else:
+			data.embed_regions(manifest.regions)
+		data.take_over_path(runtime_data_path(terrain))
+	saved.append_array(published.saved)
 	return {"ok": true, "message": "Saved %d files" % saved.size(), "saved": saved}
 
 
@@ -260,16 +259,13 @@ static func load_layers(terrain: StrataTerrain3D) -> PackedStringArray:
 	for layer in terrain.get_layers():
 		if layer.is_contribution_layer():
 			if not layer.contributions.is_empty(): continue
-			var loaded := load_contributions(terrain, layer)
+			var loaded := reload_contributions(terrain, layer)
 			if not loaded.ok:
 				push_error("Strata: %s: %s" % [layer.name, loaded.message])
 				layer.procedural_stale = true
 				layer.procedural_status = "Saved contributions not loaded: " + String(loaded.message)
 				continue
 			if loaded.contributions.is_empty(): continue
-			layer.contributions = loaded.contributions
-			layer.procedural_fields = {}
-			StrataContributions.loaded(layer)
 			if not String(loaded.message).is_empty(): layer.procedural_status += "; " + String(loaded.message)
 			filled.append(String(layer.name))
 		elif layer.procedural:
@@ -380,6 +376,7 @@ static func save_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> 
 ## file it names untouched, so a reload gets the previous generation. The in-memory result stays
 ## and is reported unsaved; the next save writes it again.
 static func _save_contribution_set(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
+	if not layer.contribution_load_error.is_empty(): return _error("Saved contributions are blocked until a successful reload: " + layer.contribution_load_error)
 	if not has_storage(terrain):
 		return _error("This terrain has no storage directory")
 	var folder := contributions_directory(terrain, layer)
@@ -443,12 +440,38 @@ static func _store_new_file(resource: Resource, path: String) -> Dictionary:
 
 
 ## Reads the saved contributor set of [param layer]: [code]{ok, contributions, message}[/code].
-## No manifest is an empty set. A manifest for another lattice or rule set, an entry whose file
+## No manifest and no contributor files is an empty set. A manifest for another lattice or rule set, an entry whose file
 ## is missing, unreadable, names another contributor or holds another revision than the manifest
 ## records fails the whole set: the layer keeps none rather than a partial or mixed merge.
+## A failed read latches a write/commit block; merely reading successfully does not remove it.
 static func load_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
+	var loaded := _read_contributions(terrain, layer)
+	if not loaded.ok:
+		layer.contribution_load_error = String(loaded.message)
+		layer.procedural_stale = true
+		layer.procedural_status = "Saved contributions not loaded: " + String(loaded.message)
+	return loaded
+
+
+## Deliberate recovery after repairing/restoring the saved set. Only a complete successful
+## read replaces the in-memory set and clears the rejection guard. No files are deleted.
+static func reload_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
+	var loaded := load_contributions(terrain, layer)
+	if not loaded.ok: return loaded
+	layer.contributions = loaded.contributions
+	layer.procedural_fields = {}
+	layer.contribution_load_error = ""
+	StrataContributions.loaded(layer)
+	return loaded
+
+
+static func _read_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
 	var path := contribution_manifest_path(terrain, layer)
 	if not FileAccess.file_exists(path):
+		var folder := contributions_directory(terrain, layer)
+		if DirAccess.dir_exists_absolute(folder):
+			for file in DirAccess.get_files_at(folder):
+				if file.get_extension() == "res": return _error("Contribution manifest %s is missing while contributor files remain" % path)
 		return {"ok": true, "contributions": {}, "message": ""}
 	var parsed: Variant = JSON.parse_string(FileAccess.get_file_as_string(path))
 	if not parsed is Dictionary or int(parsed.get("format_version", -1)) != CONTRIBUTION_FORMAT or not parsed.get("contributions") is Dictionary:

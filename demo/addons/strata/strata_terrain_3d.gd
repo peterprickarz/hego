@@ -531,8 +531,12 @@ func is_runtime_bake_stale() -> bool:
 
 ## Called by StrataBake.bake() after the complete result validated. With a storage
 ## directory the bake is also written to its fixed file there.
-func publish_runtime_data(data: StrataRuntimeData, signature: Array) -> void:
+func publish_runtime_data(data: StrataRuntimeData, signature: Array) -> Dictionary:
 	data.bake_revision = (runtime_data.bake_revision if runtime_data != null else 0) + 1
+	if StrataStorage.has_storage(self):
+		var saved := StrataStorage.save_runtime_data(self, false, data)
+		if not saved.ok:
+			return {"ok": false, "message": "Could not publish the runtime manifest; previous bake kept: " + String(saved.message)}
 	var was_stale := runtime_bake_stale
 	var previous := runtime_data
 	runtime_data = data
@@ -546,13 +550,10 @@ func publish_runtime_data(data: StrataRuntimeData, signature: Array) -> void:
 	_runtime_signature = signature
 	runtime_bake_stale = false
 	_runtime_dirty = {}
-	if StrataStorage.has_storage(self):
-		var saved := StrataStorage.save_runtime_data(self)
-		if not saved.ok:
-			push_error("Strata: bake published but not saved: " + String(saved.message))
 	runtime_data_changed.emit()
 	if was_stale:
 		runtime_bake_stale_changed.emit(false)
+	return {"ok": true}
 
 # Local runtime updates ----------------------------------------------------------
 
