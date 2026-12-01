@@ -1373,7 +1373,7 @@ Dictionary CopiaSets::read_points(const String &p_directory, double p_cell_size,
     return result;
 }
 
-Dictionary CopiaSets::set_meta(const String &p_directory, const String &p_set, const String &p_kind, bool p_locked) {
+Dictionary CopiaSets::set_set_meta(const String &p_directory, const String &p_set, const String &p_kind, bool p_locked) {
     Dictionary result;
     result["ok"] = false;
     result["error"] = String();
@@ -2229,8 +2229,8 @@ void CopiaSets::_bind_methods() {
     using namespace godot;
     ClassDB::bind_static_method("CopiaSets", D_METHOD("apply", "directory", "cell_size", "clears", "points", "intent"),
             &CopiaSets::apply, DEFVAL(String("any")));
-    ClassDB::bind_static_method("CopiaSets", D_METHOD("set_meta", "directory", "set", "kind", "locked"),
-            &CopiaSets::set_meta, DEFVAL(false));
+    ClassDB::bind_static_method("CopiaSets", D_METHOD("set_set_meta", "directory", "set", "kind", "locked"),
+            &CopiaSets::set_set_meta, DEFVAL(false));
     ClassDB::bind_static_method("CopiaSets", D_METHOD("get_sets_meta", "directory"), &CopiaSets::get_sets_meta);
     ClassDB::bind_static_method("CopiaSets", D_METHOD("edit_points", "directory", "cell_size", "set", "removes", "adds", "intent"),
             &CopiaSets::edit_points, DEFVAL(String("authored")));

@@ -51,13 +51,19 @@ int terrain_axis_texture(int id, int axis, vec3 projection_normal, inout float s
 
 // Signed material relief in metres along the terrain normal, before the renderer's
 // displacement strength and camera fade. The projections match terrain_surface_evaluate():
-// same base point, smooth normal and per-material axis weights, sampled at LOD0.
+// same base point, smooth normal and per-material axis weights. The cache may
+// filter each source height over its projected cell footprint before blending.
 float terrain_material_relief(vec3 base_point, vec3 projection_normal, float far_mix) {
 	ivec4 ids; vec4 weights; float discarded;
 	terrain_blend(base_point.xz, ids, weights, discarded);
 	float height_detail = 0.0;
 	mat3 frames[3];
 	for (int axis = 0; axis < 3; axis++) { frames[axis] = terrain_triplanar_frame(axis, projection_normal); }
+#ifdef STRATA_RELIEF_CELL_SIZE
+	vec2 gradient = -projection_normal.xz / max(projection_normal.y, 0.0001);
+	vec3 cell_dx = vec3(1.0, gradient.x, 0.0) * STRATA_RELIEF_CELL_SIZE;
+	vec3 cell_dy = vec3(0.0, gradient.y, 1.0) * STRATA_RELIEF_CELL_SIZE;
+#endif
 	// reliefs: each material's displaced height; the top set's projection uses its own strength.
 	vec4 reliefs = vec4(0.0); vec4 blend_heights = vec4(0.5); vec4 contrasts = vec4(0.0); vec4 biases = vec4(0.0);
 	for (int slot = 0; slot < 4; slot++) {
@@ -72,8 +78,16 @@ float terrain_material_relief(vec3 base_point, vec3 projection_normal, float far
 					int tid = terrain_axis_texture(id, axis, projection_normal, axis_scale);
 					float strength = tid != id ? top_material_displacement[id] : material_displacement[id];
 					vec2 uv = terrain_triplanar_uv(frames[axis], base_point) * axis_scale;
+#ifdef STRATA_RELIEF_CELL_SIZE
+					vec2 dx = terrain_triplanar_uv(frames[axis], cell_dx) * axis_scale;
+					vec2 dy = terrain_triplanar_uv(frames[axis], cell_dy) * axis_scale;
+					vec3 corner_weights;
+					vec2 sampled_alpha = vec2(terrain_bombed(id) ? terrain_bomb_ormh(tid, id, uv, dx, dy, corner_weights).a : terrain_ormh_grad(tid, uv, dx, dy).a);
+					if (far_mix > 0.0) { sampled_alpha.y = terrain_ormh_grad(tid, uv * far_uv_factor, dx * far_uv_factor, dy * far_uv_factor).a; }
+#else
 					vec2 sampled_alpha = vec2(terrain_bombed(id) ? terrain_bomb_height_lod(tid, id, uv, 0.0) : terrain_ormh_lod(tid, uv, 0.0).a);
 					if (far_mix > 0.0) { sampled_alpha.y = terrain_ormh_lod(tid, uv * far_uv_factor, 0.0).a; }
+#endif
 					blend_heights[slot] += mix(sampled_alpha.x, sampled_alpha.y, far_mix) * axis_weight;
 					reliefs[slot] += (mix(terrain_finite_height(sampled_alpha.x), terrain_finite_height(sampled_alpha.y), far_mix) - 0.5) * strength * axis_weight;
 				}

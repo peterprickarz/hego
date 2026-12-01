@@ -155,8 +155,10 @@ godot::Ref<HEGoTask> HEGoBaseNode::delete_node()
 
 void HEGoBaseNode::_bind_methods()
 {
+	godot::ClassDB::bind_method(godot::D_METHOD("get_id"), &HEGoBaseNode::get_id);
 	godot::ClassDB::bind_method(godot::D_METHOD("instantiate"), &HEGoBaseNode::instantiate);
 	godot::ClassDB::bind_method(godot::D_METHOD("delete_node"), &HEGoBaseNode::delete_node);
+	godot::ClassDB::bind_method(godot::D_METHOD("reset_node_id"), &HEGoBaseNode::reset_node_id);
 }
 
 // HEGoInputReceiverNode

@@ -133,6 +133,14 @@ func parameters() -> Dictionary:
 		emit_changed()
 
 @export_group("Near displacement geometry")
+## Displace terrain vertices along the smooth normal near the camera. Off keeps the base mesh
+## undisplaced and skips near-displacement refinement; parallax (parallax_mode) then marches
+## the full surface-cache relief instead of the residual above the mesh.
+@export var displacement_enabled := true:
+	set(value):
+		if displacement_enabled == value: return
+		displacement_enabled = value
+		emit_changed()
 ## Additional native quadtree leaves near the camera; base geometry settings
 ## above keep their independent budget and are never coarsened to pay for these.
 @export var displacement_refinement_enabled := true:
@@ -280,7 +288,7 @@ func parameters() -> Dictionary:
 		emit_changed()
 ## Pages evaluated per frame at most (pages a surface writer touches come on top, as their
 ## writer tiles are drawn).
-@export_range(1, 256, 1) var surface_cache_page_fills_per_frame := 32:
+@export_range(1, 256, 1) var surface_cache_page_fills_per_frame := 8:
 	set(value):
 		if value < 1 or value > 256 or surface_cache_page_fills_per_frame == value: return
 		surface_cache_page_fills_per_frame = value
@@ -312,16 +320,32 @@ func parameters() -> Dictionary:
 		if is_equal_approx(surface_cache_debug_age_seconds, value): return
 		surface_cache_debug_age_seconds = value
 		emit_changed()
-## Prototype. Per-pixel parallax of the relief that is finer than the displaced mesh, marched
-## through the surface cache's relief (needs surface_cache_enabled). The mesh keeps the relief of
-## its vertex spacing; the ray sees the rest, at the cache level matching the pixel. Smooth reads
-## the relief bilinearly, Columns per cache cell (flat-topped texel columns with walls). No
-## depth is written and nothing is cast into shadow maps.
-@export_enum("Off:0", "Smooth:1", "Columns:2") var parallax_mode := 0:
+## Ray-march the surface cache's relief above and below the displaced mesh. Smooth and Columns
+## use the original height samples. Adaptive filters heights for the cache cell size and fades
+## relief as it falls below a pixel. Terrain collision always uses the baked heightfield.
+@export_enum("Off:0", "Smooth:1", "Columns:2", "Adaptive:3") var parallax_mode := 0:
 	set(value):
-		if value < 0 or value > 2: return
+		if value < 0 or value > 3: return
 		if parallax_mode == value: return
 		parallax_mode = value
+		emit_changed()
+## Trace local relief toward the selected directional light in terrain light hooks that support it.
+@export var parallax_sun_shadow_enabled := false:
+	set(value):
+		if parallax_sun_shadow_enabled == value: return
+		parallax_sun_shadow_enabled = value
+		emit_changed()
+## Directional light used by the Adaptive relief shadow. Path relative to the terrain node.
+@export_node_path("DirectionalLight3D") var parallax_sun_path: NodePath:
+	set(value):
+		if parallax_sun_path == value: return
+		parallax_sun_path = value
+		emit_changed()
+## Use the Adaptive relief intersection for camera depth, including contacts with opaque objects.
+@export var parallax_depth_write_enabled := false:
+	set(value):
+		if parallax_depth_write_enabled == value: return
+		parallax_depth_write_enabled = value
 		emit_changed()
 ## Distance in metres where the parallax has faded out (it fades from 60 % of it).
 @export_range(0.0, 64.0, 0.5) var parallax_radius := 8.0:

@@ -18,10 +18,10 @@ const _CAMERA_HEIGHT := 50000.0
 const _MEASURE_DELAY := 4
 
 ## Tiles drawn per frame at most (one viewport render each).
-var tiles_per_frame := 16
+var tiles_per_frame := 3
 ## Viewports kept at most (about 1 MB each for 128-cell pages). A tile holds its viewport for
 ## two frames.
-var max_viewports := 32
+var max_viewports := 16
 ## Viewports idle this long (seconds) are freed, except one.
 var idle_release_seconds := 5.0
 var registry: StrataSurfaceWriterRegistry

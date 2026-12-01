@@ -56,8 +56,12 @@ func run() -> void:
 	var patch: MeshInstance3D = renderer._patches.values()[0]
 	var previous_bounds := patch.custom_aabb
 	material.displacement_strength = 0.1
-	renderer.displacement_enabled = false
+	renderer._update_patch_bounds(patch)
 	check(patch.custom_aabb == previous_bounds, "Bounds use cached shader multiplier, not edited resource")
+	renderer.displacement_enabled = false
+	check(patch.custom_aabb.size.y < previous_bounds.size.y, "Disabling vertex displacement removes its bounds padding")
+	renderer.displacement_enabled = true
+	check(patch.custom_aabb == previous_bounds, "Reenabling displacement restores bounds from cached shader values")
 	source.base_bounds = Rect2(-8, -8, 16, 16)
 	check(renderer.refresh_heightfield(), "Valid bounds refresh succeeds")
 	check(renderer._render_bounds == source.base_bounds, "Field and patches share refreshed bounds")

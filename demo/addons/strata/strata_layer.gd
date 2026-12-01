@@ -3,6 +3,8 @@ class_name StrataLayer
 extends Node
 ## A sparse edit layer. Its native resource stores explicit sample ownership.
 
+signal procedural_fields_saved
+
 enum Composition { REPLACE, ADD }
 
 ## Procedural targets are replaced by complete validated cook results. Paint on
@@ -120,6 +122,12 @@ func _ready() -> void:
 	if not data.changed.is_connected(_data_changed):
 		data.changed.connect(_data_changed)
 	_data_changed()
+
+## Give a scene with deferred field references a chance to restore its exact set.
+## ERR_DOES_NOT_EXIST lets storage discover a legacy layer from its directory.
+## A save requires the fields in memory, even when playback deferred them.
+func restore_scene_fields(_for_save := false) -> Error:
+	return OK if not procedural_fields.is_empty() else ERR_DOES_NOT_EXIST
 
 func ensure_identity() -> String:
 	if layer_id.is_empty():
