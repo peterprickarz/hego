@@ -108,6 +108,15 @@ public:
     // bytes. Everything is validated before anything changes; one change is emitted when a tile
     // changed. Returns {ok, message, changed: Array[Vector2i], owned}.
     godot::Dictionary merge_tiles(godot::StringName p_channel, const godot::Array &p_sources, const godot::PackedFloat64Array &p_offsets, int64_t p_rule, const godot::Array &p_tiles);
+    // Makes exactly the listed tiles of p_channel those of p_source (same channel format):
+    // a listed tile p_source does not hold is erased here, one it holds is moved out of
+    // p_source (which keeps none of the listed tiles afterwards). Tiles outside the list are
+    // never touched, and a listed tile whose content does not change keeps its bytes. Every
+    // check (source, format, tile coordinates, retained tile budget) runs before anything
+    // changes; with p_apply false nothing changes at all, so callers can validate several
+    // resources before committing any. Returns {ok, message, changed: Array[Vector2i]}
+    // (changed is only filled when p_apply is true).
+    godot::Dictionary take_tiles(godot::StringName p_channel, const godot::Ref<StrataLayerData> &p_source, const godot::Array &p_tiles, bool p_apply = true);
     static godot::Dictionary validate_dense(const godot::Ref<godot::Image> &p_image, const godot::Ref<godot::Image> &p_ownership = godot::Ref<godot::Image>());
     // Registry-order scalar fields (1 to 32), one lattice up to 20 Mi samples (aggregate input at most 256 Mi samples). Mechanical top4
     // selection only; all habitat/placement rules remain in the producer.
