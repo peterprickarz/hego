@@ -242,31 +242,51 @@ uniform float parallax_wall_shade = 0.75;
 // 1: hit height (red above the mesh, blue below), walls green. 2: mip and step count.
 uniform int parallax_debug = 0;
 
-// Height of the fine surface above the displaced mesh, in metres along the normal (0 where a
-// page the ray crosses is not resident).
-float terrain_parallax_residual(vec2 position, int level, int mesh_level, float mesh_fade, float amplitude) {
+// The depth shell also contributes to depth and contact shading straight down,
+// when its lateral travel is zero. Fade the ray out below a pixel in either view.
+float terrain_parallax_fade(float view_distance, float reach, float footprint) {
+	float fade = 1.0 - smoothstep(parallax_radius * 0.6, parallax_radius, view_distance);
+	if (parallax_mode == 3) {
+		float pixels = max(parallax_depth, reach) / max(footprint, 0.000001);
+		fade *= smoothstep(0.25, 1.0, pixels);
+	}
+	return fade;
+}
+
+// Height of the fine surface above the displaced mesh in metres along the normal.
+// A light ray can distinguish a missing page from an actual blocker at zero height.
+bool terrain_parallax_sample(vec2 position, int level, int mesh_level, float mesh_fade, float amplitude, out float relief) {
+	relief = 0.0;
 	vec3 at;
-	if (!strata_vt_locate(position, level, at)) { return 0.0; }
+	if (!strata_vt_locate(position, level, at)) { return false; }
 	float fine = parallax_mode == 2 ? vt_relief_cell(at) : vt_relief_linear(at);
 	float mesh = 0.0;
 	if (mesh_fade > 0.0) {
-		if (!strata_vt_locate(position, mesh_level, at)) { return 0.0; }
+		if (!strata_vt_locate(position, mesh_level, at)) { return false; }
 		mesh = vt_relief_linear(at) * mesh_fade;
 	}
-	return clamp((fine - mesh) * amplitude, -parallax_depth, parallax_depth);
+	relief = clamp((fine - mesh) * amplitude, -parallax_depth, parallax_depth);
+	return true;
+}
+
+float terrain_parallax_residual(vec2 position, int level, int mesh_level, float mesh_fade, float amplitude) {
+	float relief;
+	terrain_parallax_sample(position, level, mesh_level, mesh_fade, amplitude, relief);
+	return relief;
 }
 
 // The terrain position a pixel shows: where its view ray meets the fine relief. position and
 // base_point are the pixel's undisplaced surface point, view the unit terrain-local direction
 // to the camera, footprint the pixel's size on the surface in metres. info: hit height above
 // the mesh in shell units (-1..1), 1 on a column wall, mip, share of parallax_steps.
-vec2 terrain_parallax(vec2 position, vec3 base_point, vec3 normal, vec3 view, float footprint, out vec4 info) {
+// trace_scales retains the exact mesh fade and amplitude for the light ray at the hit.
+vec2 terrain_parallax(vec2 position, vec3 base_point, vec3 normal, vec3 view, float footprint, out vec4 info, out vec2 trace_scales) {
 	info = vec4(0.0);
+	trace_scales = vec2(0.0);
 	int top = int(vt_params.w);
 	if (parallax_mode == 0 || parallax_depth <= 0.0 || vt_params.y <= 0.0) { return position; }
 	float view_distance = distance(base_point, camera_position);
-	float fade = 1.0 - smoothstep(parallax_radius * 0.6, parallax_radius, view_distance);
-	if (fade <= 0.0) { return position; }
+	if (view_distance >= parallax_radius) { return position; }
 	float mesh_fade = displacement_enabled ? 1.0 - smoothstep(displacement_radius * 0.55, displacement_radius, view_distance) : 0.0;
 	int mesh_level = vt_relief_mip;
 	if (mesh_level < 0) {
@@ -280,10 +300,22 @@ vec2 terrain_parallax(vec2 position, vec3 base_point, vec3 normal, vec3 view, fl
 	float cosine = dot(view, normal);
 	vec2 slide = (view - normal * cosine).xz / max(cosine, 0.25);
 	float reach = length(slide) * parallax_depth;
+	float fade = terrain_parallax_fade(view_distance, reach, footprint);
+	// A coarse triangle can face the eye while its smooth heightfield tangent faces
+	// away. Its ray has no front-facing shell to intersect; ease out at the horizon.
+	if (parallax_mode == 3) { fade *= smoothstep(0.0, 0.1, cosine); }
+	if (fade <= 0.0) { return position; }
 	int level = clamp(strata_vt_footprint_mip(footprint, surface_cache_lod_bias), min(max(parallax_min_level, 0), top), top);
 	vec3 probe;
-	while (level < mesh_level && !strata_vt_locate(position, level, probe)) { level++; }
-	if (level >= mesh_level) { return position; }
+	// Where the mesh is fading out, the ray can carry the share of a coarser
+	// page that is no longer displaced. This also covers pages beyond the mesh.
+	int limit = (parallax_mode == 3 && mesh_fade < 1.0) ? top + 1 : mesh_level;
+	while (level < limit && !strata_vt_locate(position, level, probe)) { level++; }
+	if (level >= limit) { return position; }
+	if (parallax_mode == 3 && level >= mesh_level) {
+		fade *= 1.0 - mesh_fade;
+		mesh_fade = 0.0;
+	}
 	if (mesh_fade > 0.0 && !strata_vt_locate(position, mesh_level, probe)) { return position; }
 	float texel = vt_params.x * exp2(float(level));
 	// One step per cell crossed (columns: finer, so thin ones are not stepped over).
@@ -312,6 +344,7 @@ vec2 terrain_parallax(vec2 position, vec3 base_point, vec3 normal, vec3 view, fl
 		wall = step(step_height * 0.125 + 0.0003, terrain_parallax_residual(shown, level, mesh_level, mesh_fade, amplitude) - hit);
 	}
 	info = vec4(hit / parallax_depth, wall, float(level), float(count) / float(max(parallax_steps, 4)));
+	trace_scales = vec2(mesh_fade, amplitude);
 	return shown;
 }
 
@@ -536,6 +569,31 @@ float terrain_ao_overlay(vec3 local_point, vec3 local_dx, vec3 local_dy, float v
 STRATA_MATERIAL_HOOK_FUNCTIONS
 #endif
 
+#ifdef STRATA_RELIEF_SUN_SHADOW
+// World direction towards the terrain's assigned sun. Zero disables the trace.
+uniform vec3 parallax_sun_direction = vec3(0.0);
+// Fragment-to-light data. The light stage only walks the cache for the sun.
+varying vec4 strata_relief_hit;       // terrain XZ, signed hit height in metres, fine VT mip
+varying vec4 strata_relief_sun_step;  // XZ step, normal-height step, trace amplitude
+varying float strata_relief_mesh_fade;
+const int STRATA_RELIEF_SHADOW_STEPS = 6;
+
+float strata_relief_sun_visibility(vec4 hit, vec4 ray_step, float mesh_fade) {
+	if (ray_step.w <= 0.0) { return 1.0; }
+	float obstruction = 0.0;
+	// Start above the resolved hit to avoid darkening a flat surface through hit rounding.
+	float bias = max(0.00005, parallax_depth * 0.025);
+	for (int i = 1; i <= STRATA_RELIEF_SHADOW_STEPS; i++) {
+		vec2 position = hit.xy + ray_step.xy * float(i);
+		float ray_height = hit.z + ray_step.z * float(i) + bias;
+		float relief;
+		if (!terrain_parallax_sample(position, int(hit.w), vt_relief_mip, mesh_fade, ray_step.w, relief)) { break; }
+		obstruction = max(obstruction, smoothstep(0.0, bias * 3.0, relief - ray_height));
+	}
+	return 1.0 - 0.7 * obstruction;
+}
+#endif
+
 // StrataRenderSettings.custom_light_include: the renderer defines STRATA_CUSTOM_LIGHT and
 // replaces the marker line below with the include's code, which defines light(). The plain
 // shader file never has it defined.
@@ -573,7 +631,7 @@ void vertex() {
 	strata_world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 #endif
 	// Holes: a NaN position drops every triangle that uses this vertex (terrain_vertex_hole()).
-	// The fragment shader has no discard, so depth and shadow passes keep early depth testing.
+	// Dropping the triangle here keeps hole masking out of the fragment and shadow passes.
 	if (has_holes && terrain_vertex_hole(terrain_position)) { VERTEX = vec3(uintBitsToFloat(0x7fc00000u)); }
 }
 
@@ -591,10 +649,53 @@ void fragment() {
 	// derivatives stay those of the unmoved point (the moved one jumps between pixels).
 	vec2 surface_position = terrain_position;
 	vec4 parallax_info = vec4(0.0);
+#ifdef STRATA_RELIEF_DEPTH
+	// Godot requires a value on every fragment path once DEPTH is written.
+	DEPTH = FRAGCOORD.z;
+#endif
+#ifdef STRATA_RELIEF_SUN_SHADOW
+	strata_relief_hit = vec4(0.0);
+	strata_relief_sun_step = vec4(0.0);
+	strata_relief_mesh_fade = 0.0;
+#endif
 #ifdef STRATA_SURFACE_CACHE
-	if (parallax_mode != 0) {
+	// The prototype represents the perspective camera surface, including its depth prepass.
+	// Shadow maps and orthographic GI voxelization use the physical displaced mesh.
+	bool trace_relief = parallax_mode != 0 && (parallax_mode != 3 || (!IN_SHADOW_PASS && PROJECTION_MATRIX[3][3] == 0.0));
+	if (trace_relief) {
 		vec3 local_view = normalize(transpose(mat3(MODEL_MATRIX)) * (mat3(INV_VIEW_MATRIX) * VIEW));
-		surface_position = terrain_parallax(terrain_position, base_point, projection_normal, local_view, max(length(point_dx), length(point_dy)), parallax_info);
+		vec2 trace_scales;
+		surface_position = terrain_parallax(terrain_position, base_point, projection_normal, local_view, max(length(point_dx), length(point_dy)), parallax_info, trace_scales);
+#ifdef STRATA_RELIEF_DEPTH
+		if (parallax_mode == 3 && parallax_info.w > 0.0) {
+			float ray_distance = parallax_info.x * parallax_depth / max(dot(local_view, projection_normal), 0.25);
+			vec4 mesh_clip = PROJECTION_MATRIX * vec4(VERTEX, 1.0);
+			vec4 hit_clip = PROJECTION_MATRIX * vec4(VERTEX + VIEW * ray_distance, 1.0);
+			// Forward+ projects directly to reverse-Z [0,1]. Apply just the difference to
+			// raster depth, preserving its exact value when the residual is zero.
+			if (hit_clip.w > 0.0001 && mesh_clip.w > 0.0001) {
+				float depth_delta = hit_clip.z / hit_clip.w - mesh_clip.z / mesh_clip.w;
+				DEPTH = clamp(FRAGCOORD.z + depth_delta, 0.0, 1.0);
+			}
+		}
+#endif
+#ifdef STRATA_RELIEF_SUN_SHADOW
+		if (parallax_mode == 3 && parallax_info.w > 0.0 && trace_scales.y > 0.0) {
+			vec3 local_sun = transpose(mat3(MODEL_MATRIX)) * parallax_sun_direction;
+			float incidence = dot(local_sun, projection_normal);
+			vec2 across = (local_sun - projection_normal * incidence).xz;
+			float hit_height = parallax_info.x * parallax_depth;
+			if (incidence > 0.0 && dot(across, across) > 0.000001) {
+				// Stop on leaving the shell; at grazing angles bound the lateral walk by
+				// the actual sampled mip so the short ray cannot skip arbitrary blockers.
+				float texel = vt_params.x * exp2(parallax_info.z);
+				float step_length = min((parallax_depth - hit_height) / (incidence * float(STRATA_RELIEF_SHADOW_STEPS)), texel / length(across));
+				strata_relief_hit = vec4(surface_position, hit_height, parallax_info.z);
+				strata_relief_sun_step = vec4(across * step_length, incidence * step_length, trace_scales.y);
+				strata_relief_mesh_fade = trace_scales.x;
+			}
+		}
+#endif
 		base_point = vec3(surface_position.x, base_point.y + dot(smooth_gradient, surface_position - terrain_position), surface_position.y);
 	}
 #endif

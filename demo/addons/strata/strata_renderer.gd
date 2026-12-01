@@ -156,14 +156,21 @@ var _source: Node3D
 var _runtime_bounds := Rect2()
 var _runtime_mode := false
 var _camera: Camera3D
+var _parallax_sun: DirectionalLight3D
 var _mesher: RefCounted
 var _shader_material: ShaderMaterial
 ## Rain wetness 0-1 for the terrain shader's surface_wetness uniform (darker, smoother
 ## ground). Runtime state, not saved; kept when the material is rebuilt.
+var _last_writer_wetness := 0.0
 var surface_wetness := 0.0:
 	set(value):
-		surface_wetness = clampf(value, 0.0, 1.0)
+		var clamped := clampf(value, 0.0, 1.0)
+		if is_equal_approx(surface_wetness, clamped): return
+		surface_wetness = clamped
 		if _shader_material != null: _shader_material.set_shader_parameter("surface_wetness", surface_wetness)
+		if _surface_cache != null and (absf(surface_wetness - _last_writer_wetness) >= 0.02 or surface_wetness == 0.0 or surface_wetness == 1.0):
+			_last_writer_wetness = surface_wetness
+			_surface_cache.request_writer_refresh()
 # World-space AO overlay (set_ao_overlay): runtime state, not saved; empty = off.
 var _ao_overlay := {}
 var _variant_shaders := {}
@@ -547,6 +554,11 @@ func _process(_delta: float) -> void:
 	if not local_camera.is_finite():
 		return
 	_shader_material.set_shader_parameter("camera_position", local_camera)
+	if render_settings != null and render_settings.parallax_mode == 3 and render_settings.parallax_sun_shadow_enabled:
+		var to_sun := Vector3.ZERO
+		if is_instance_valid(_parallax_sun) and _parallax_sun.is_visible_in_tree():
+			to_sun = _parallax_sun.global_basis.z.normalized()
+		_shader_material.set_shader_parameter("parallax_sun_direction", to_sun)
 	_update_pixel_angle()
 	_update_surface_cache(local_camera)
 	if _refinement_requested() and _mesher != null and not _mesher.has_method("select_refined_patches") and _refinement_warning_emitted and not _lod_settings_dirty: return
@@ -741,7 +753,9 @@ func _update_surface_cache(local_camera: Vector3) -> void:
 		_surface_cache.mark_material_dirty()
 	_surface_cache.page_fills_per_frame = render_settings.surface_cache_page_fills_per_frame
 	_surface_cache.refresh_pages_per_frame = render_settings.surface_cache_refresh_pages_per_frame
+	_surface_cache.refresh_continuous = Engine.is_editor_hint()
 	_surface_cache.publish_globals = render_settings.surface_cache_publish_globals
+	_surface_cache.filter_relief = render_settings.parallax_mode == 3
 	var configured := _surface_cache.configure(_render_bounds, render_settings.surface_cache_texels_per_metre, render_settings.surface_cache_page_size, render_settings.surface_cache_pool_pages)
 	_surface_cache.set_height_range(_height_min, _height_max)
 	_stats.surface_cache = _surface_cache.stats
@@ -769,12 +783,13 @@ func _update_surface_cache(local_camera: Vector3) -> void:
 		_surface_cache.feedback_keys = _vt_feedback.take_requests()
 		_stats.surface_cache_feedback = _vt_feedback.get_stats()
 	# Other shaders read the displaced ground, whether or not the terrain takes its relief here.
-	_surface_cache.relief_mip = _surface_cache_relief_level() if displacement_enabled else -1
-	_surface_cache.relief_radius = displacement_refinement_radius * 1.25 + 4.0
+	var vertex_displacement := displacement_enabled and displacement_refinement_radius > 0.0
+	_surface_cache.relief_mip = _surface_cache_relief_level() if vertex_displacement else -1
+	_surface_cache.relief_radius = displacement_refinement_radius * 1.25 + 4.0 if vertex_displacement else 0.0
 	_surface_cache.bilinear_readers = filter != 0
 	var creases := smooth_shading and crease_angle_degrees < 180.0
 	_surface_cache.update(_shader_material, _variant_defines(creases, pixel_sampling), local_camera, _writer_pass)
-	_surface_cache.publish(_source.global_transform, local_camera, displacement_refinement_radius if displacement_enabled else 0.0, displacement_strength, render_settings.terrain_specular)
+	_surface_cache.publish(_source.global_transform, local_camera, displacement_refinement_radius if vertex_displacement else 0.0, displacement_strength, render_settings.terrain_specular)
 	if _surface_cache_variant:
 		var relief_mip := _surface_cache.relief_mip if render_settings.surface_cache_displacement else -1
 		# Set on change only: a texture parameter rebuilds the material's uniform set.
@@ -954,7 +969,7 @@ func _update_shading_variant() -> void:
 	var wants_creases := smooth_shading and crease_angle_degrees < 180.0
 	var wants_cache := _surface_cache_wanted()
 	var light := _light_code_applied
-	var key := ("creases|" if wants_creases else "smooth|") + ("pixel|" if pixel_sampling else "") + ("cache|" if wants_cache else "") + ("" if light.is_empty() else "light%x|" % light.hash()) + _hook_key_applied
+	var key := ("creases|" if wants_creases else "smooth|") + ("pixel|" if pixel_sampling else "") + ("cache|" if wants_cache else "") + _relief_defines(wants_cache) + ("" if light.is_empty() else "light%x|" % light.hash()) + _hook_key_applied
 	if key == _active_shader_key: return
 	var target := _surface_shader(wants_creases)
 	# Rebinding happens only on explicit variant or custom-code changes, never
@@ -989,28 +1004,30 @@ func _surface_shader(creases: bool) -> Shader:
 	_stats.custom_light_active = false
 	_stats.custom_light_failed = false
 	var light := _light_code_applied
+	var cache := _surface_cache_wanted()
+	var relief := _relief_defines(cache)
 	# The light include is first compiled without material hooks, in the variant used then.
 	var light_shader: Shader = null
 	if not light.is_empty():
-		light_shader = _compiled_shader(_with_custom_light(_variant_defines(creases, pixel_sampling, _surface_cache_wanted()) + _plain_shader_code(), light))
+		light_shader = _compiled_shader(_with_custom_light(relief + _variant_defines(creases, pixel_sampling, cache) + _plain_shader_code(), light))
 		if light_shader == null:
 			push_error("custom_light_include does not compile, so the terrain uses Godot's built-in light model. The SHADER ERROR printed above (when this code was first compiled) gives the reason.")
 			_stats.custom_light_failed = true
 			light = ""
 	if not _hook_spec_applied.is_empty():
 		var entries := _hook_spec_applied
-		var shader := _compiled_shader(_hook_shader_code(entries, creases, pixel_sampling, _surface_cache_wanted(), light))
+		var shader := _compiled_shader(relief + _hook_shader_code(entries, creases, pixel_sampling, cache, light))
 		if shader == null:
 			entries = []
 			for entry: Dictionary in _hook_spec_applied:
-				if _compiled_shader(_hook_shader_code([entry], creases, pixel_sampling, _surface_cache_wanted(), light)) != null:
+				if _compiled_shader(relief + _hook_shader_code([entry], creases, pixel_sampling, cache, light)) != null:
 					entries.append(entry)
 				else:
 					failed_ids.append(entry.id)
 					push_error("%s: custom_fragment_code does not compile, so this material renders without it. The SHADER ERROR printed above (when this code was first compiled) gives the reason." % entry.label)
 			_stats.custom_shader_failed_ids = failed_ids
 			if not entries.is_empty():
-				shader = _compiled_shader(_hook_shader_code(entries, creases, pixel_sampling, _surface_cache_wanted(), light))
+				shader = _compiled_shader(relief + _hook_shader_code(entries, creases, pixel_sampling, cache, light))
 				if shader == null:
 					push_error("The custom_fragment_code of materials %s compiles separately but not together; the terrain uses its plain shader." % ", ".join(entries.map(func(entry: Dictionary) -> String: return entry.label)))
 		if shader != null:
@@ -1023,10 +1040,9 @@ func _surface_shader(creases: bool) -> Shader:
 	if not light.is_empty():
 		_stats.custom_light_active = true
 		return light_shader
-	var cache := _surface_cache_wanted()
 	if not creases and not pixel_sampling and not cache:
 		return load(SURFACE_SHADER_PATH)
-	var defines := _variant_defines(creases, pixel_sampling, cache)
+	var defines := relief + _variant_defines(creases, pixel_sampling, cache)
 	if not _variant_shaders.has(defines):
 		var variant := Shader.new()
 		variant.code = defines + _plain_shader_code()
@@ -1062,6 +1078,13 @@ static func _with_custom_light(code: String, light: String) -> String:
 ## the cache's relief texture to the vertex shader.
 static func _variant_defines(creases: bool, pixel: bool, cache := false) -> String:
 	return ("#define STRATA_PIXEL_SAMPLING\n" if pixel else "") + ("#define HEGO_TERRAIN_CREASES\n" if creases else "") + ("#define STRATA_SURFACE_CACHE\n" if cache else "")
+
+func _relief_defines(cache: bool) -> String:
+	if not cache or render_settings.parallax_mode != 3: return ""
+	var defines := ""
+	if render_settings.parallax_sun_shadow_enabled: defines += "#define STRATA_RELIEF_SUN_SHADOW\n"
+	if render_settings.parallax_depth_write_enabled: defines += "#define STRATA_RELIEF_DEPTH\n"
+	return defines
 
 static func _compiled_shader(code: String) -> Shader:
 	if _generated_shaders.has(code): return _generated_shaders[code]
@@ -1217,10 +1240,11 @@ func _update_material_settings() -> void:
 	for patch in _patches.values():
 		_update_patch_bounds(patch)
 
-## Parallax (prototype) reads only the fragment shader's uniforms: nothing in the cache or the
-## geometry depends on it.
 func _update_parallax_settings() -> void:
 	if _shader_material == null or render_settings == null: return
+	_parallax_sun = null
+	if render_settings.parallax_sun_shadow_enabled and is_instance_valid(_source) and not render_settings.parallax_sun_path.is_empty():
+		_parallax_sun = _source.get_node_or_null(render_settings.parallax_sun_path) as DirectionalLight3D
 	_shader_material.set_shader_parameter("parallax_mode", render_settings.parallax_mode)
 	_shader_material.set_shader_parameter("parallax_radius", maxf(render_settings.parallax_radius, 0.0001))
 	_shader_material.set_shader_parameter("parallax_depth", render_settings.parallax_depth)
@@ -1696,16 +1720,15 @@ func _quality_changed() -> void:
 	far_uv_factor = render_settings.far_uv_factor
 	uv_near_distance = render_settings.uv_near_distance
 	uv_far_distance = render_settings.uv_far_distance
+	displacement_enabled = render_settings.displacement_enabled
 	displacement_refinement_enabled = render_settings.displacement_refinement_enabled
 	displacement_vertex_spacing = render_settings.displacement_vertex_spacing
 	displacement_refinement_radius = render_settings.displacement_refinement_radius
 	displacement_refinement_budget = render_settings.displacement_refinement_budget
-	var pixel_changed := pixel_sampling != render_settings.pixel_sampling
 	pixel_sampling = render_settings.pixel_sampling
 	if _shader_material != null and _custom_light_code() != _light_code_applied:
 		_schedule_light_rebuild()
-	if _shader_material != null and (pixel_changed or _surface_cache_variant != _surface_cache_wanted()):
-		_update_shading_variant()
+	if _shader_material != null: _update_shading_variant()
 	_update_parallax_settings()
 	_update_cache_shading_settings()
 	_mark_cache_material_dirty()
@@ -1969,7 +1992,7 @@ func _update_patch_bounds(patch: MeshInstance3D) -> void:
 	# Matches the cached uniform values, even if a source Resource is edited later.
 	# Relief moves along the unit terrain normal, so on cliffs its full reach is
 	# lateral; pad X/Z by the same reach as Y.
-	var reach := maxf(displacement_strength, 0.0) * _bound_displacement_multiplier * 0.5
+	var reach := maxf(displacement_strength, 0.0) * _bound_displacement_multiplier * 0.5 if displacement_enabled and displacement_refinement_radius > 0.0 else 0.0
 	var lateral := reach + 0.01
 	var padding := reach + 0.1
 	var range := _patch_height_range(bounds)
@@ -2358,10 +2381,17 @@ func _build_region_state(spec: Dictionary, regions: Dictionary, plan: Dictionary
 			if resident:
 				minimum = minf(minimum, (regions[xy] as StrataRegionData).height_min)
 				maximum = maxf(maximum, (regions[xy] as StrataRegionData).height_max)
-	var arrays := {}
-	var far_arrays := {}
+	# On first preview the renderer already has its empty slot arrays. Installing the
+	# coarse images changes the table, bounds and coarse textures but none of those slots.
+	var reuse_slots: bool = plan.active and _residency.get("active", false) \
+			and regions.is_empty() and _regions.is_empty() and _coarse_images.is_empty() \
+			and not plan.coarse_maps.is_empty() and _region_spec == spec \
+			and plan.near_slots == _residency.near_slots and plan.far_slots == _residency.far_slots \
+			and plan.far_level == _residency.far_level
+	var arrays := _region_arrays if reuse_slots else {}
+	var far_arrays := _far_arrays if reuse_slots else {}
 	for name in spec.maps:
-		if not _SHADER_MAPS.has(name): continue
+		if reuse_slots or not _SHADER_MAPS.has(name): continue
 		var description: Dictionary = spec.maps[name]
 		var size := StrataRegions.map_size(spec.cells, description, 0)
 		var blank := Image.create(size.x, size.y, false, int(description.format))

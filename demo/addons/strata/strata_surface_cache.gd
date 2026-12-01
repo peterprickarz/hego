@@ -305,11 +305,15 @@ var page_size := 128
 ## Slots in the pool (rounded up to whole atlas layers).
 var pool_pages := 1024
 ## Pages evaluated per frame at most (pages drawn with a writer tile come on top).
-var page_fills_per_frame := 32
+var page_fills_per_frame := 8
 ## On-screen pages a surface writer touches that are drawn again per frame while no requested
-## page waits (0: never). Writer materials that change slowly, such as rain wetness, reach the
-## cache this way without an invalidation; stats.refresh_cycle_frames is a full pass.
+## page waits (0: never). At runtime a single refresh sweep runs only when requested (e.g.
+## when rain wetness changes via request_writer_refresh()), avoiding idle SubViewport/fill GPU
+## cost when writer materials are static; set refresh_continuous = true (editor default) for
+## continuous background polling.
 var refresh_pages_per_frame := 2
+var refresh_continuous := false
+var _refresh_remaining := 0
 ## Half-size in cells, per mip, of the square around the camera whose pages are requested while
 ## no feedback names the visible pages.
 var ring_cells := 448
@@ -323,6 +327,8 @@ var feedback_keys := PackedInt32Array()
 ## the camera within which its pages are always requested: vertices cannot wait for feedback.
 var relief_mip := -1
 var relief_radius := 0.0
+## Filter material relief to the footprint of each cache cell before composing writer relief.
+var filter_relief := false
 ## Readers of the published cache filter cells bilinearly (the terrain does) instead of taking
 ## the nearest one.
 var bilinear_readers := false
@@ -662,18 +668,32 @@ func _key_of_slot_cells(mip: int, first: Vector2i) -> Vector3i:
 
 ## The slot of a page, taking a free one or evicting the least recently requested page for it
 ## (not those requested within the on-screen frames). -1 when none can go.
+## Schedules one full background refresh sweep over on-screen writer-touched pages (spread at
+## refresh_pages_per_frame per frame) so gradual writer uniform changes such as rain wetness
+## reach cached pages without continuous idle cost once caught up.
+func request_writer_refresh() -> void:
+	_refresh_remaining = maxi(_slot_key.size(), pool_pages)
+	_refresh_pass_start = _frame
+
+
 ## Background refresh: while every requested page is resident and current or waits for its
 ## writer tile, the on-screen pages a surface writer touches are queued again in slot order,
 ## refresh_pages_per_frame at a time. Each keeps its slot and its content until the tile is drawn.
 func _refresh_writer_pages(writers: Node) -> void:
 	stats.refreshed_last_frame = 0
 	if refresh_pages_per_frame <= 0 or _slot_key.is_empty() or not bool(writers.call("has_writers")): return
+	if not refresh_continuous and _refresh_remaining <= 0: return
 	if _awaiting.size() > 2 * refresh_pages_per_frame: return
 	for key: Vector3i in _asked:
 		if not _awaiting.has(key): return
 	var picked := 0
-	for scanned in mini(_REFRESH_SCAN, _slot_key.size()):
+	var scan_limit := mini(_REFRESH_SCAN, _slot_key.size())
+	if not refresh_continuous:
+		scan_limit = mini(scan_limit, _refresh_remaining)
+	for scanned in scan_limit:
 		if picked >= refresh_pages_per_frame: break
+		if not refresh_continuous:
+			_refresh_remaining = maxi(_refresh_remaining - 1, 0)
 		var slot := _refresh_cursor
 		_refresh_cursor += 1
 		if _refresh_cursor >= _slot_key.size():
@@ -788,6 +808,8 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 	if _parameter_dirty:
 		_parameter_dirty = false
 		_gather_material(material)
+	if filter_relief:
+		defines += "#define STRATA_RELIEF_CELL_SIZE fill.texel\n"
 	if defines != _defines:
 		_defines = defines
 		_refill = true
