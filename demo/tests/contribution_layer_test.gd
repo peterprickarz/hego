@@ -71,6 +71,7 @@ func merged(layer: StrataLayer, channel: String, rect: Rect2i) -> PackedByteArra
 	return (dense.image as Image).get_data() + (dense.ownership as Image).get_data()
 
 func _run() -> void:
+	signed_lattice_axes()
 	var scene := Node3D.new(); root.add_child(scene); current_scene = scene
 	native_merge()
 	native_take()
@@ -647,3 +648,48 @@ func check_rejected_storage(terrain: StrataTerrain3D, layer: StrataLayer, host: 
 	var same := DirAccess.get_files_at(folder) == files
 	for file in files: same = same and FileAccess.get_file_as_bytes(folder.path_join(file)) == bytes[file]
 	check(same, label + " preserves the rejected manifest and every remaining contributor file")
+
+
+## Real HEGo heightfields may transpose or reverse their image axes. Compare
+## asymmetric values AND ownership at world coordinates, without mutating callers.
+func signed_lattice_axes() -> void:
+	var layer := StrataLayer.new()
+	layer.name = "AxisContract"
+	layer.procedural = true
+	layer.contribution_spacing = 1.0
+	layer.contribution_rules = {"height": {"merge": "min", "composition": "add"}}
+	for swap in [false, true]:
+		for sign_x in [-1.0, 1.0]:
+			for sign_z in [-1.0, 1.0]:
+				var size := Vector2i(2, 3) if swap else Vector2i(3, 2)
+				var sx := Vector3(0, 0, sign_z) if swap else Vector3(sign_x, 0, 0)
+				var sy := Vector3(sign_x, 0, 0) if swap else Vector3(0, 0, sign_z)
+				var origin := Vector3(32 + (2 if sign_x < 0 else 0), 0, 40 + (1 if sign_z < 0 else 0))
+				var values := Image.create(size.x, size.y, false, Image.FORMAT_RF)
+				var owned := Image.create(size.x, size.y, false, Image.FORMAT_RF)
+				for y in size.y:
+					for x in size.x:
+						var world := origin + sx * x + sy * y
+						values.set_pixel(x, y, Color(world.x + 10 * world.z, 0, 0, 1))
+						owned.set_pixel(x, y, Color(0 if world.x == 32 and world.z == 40 else 1, 0, 0, 1))
+				var before := values.get_data() + owned.get_data()
+				var f := {"name": "height", "image": values, "ownership": owned, "composition": "add", "sample_origin": origin, "sample_step_x": sx, "sample_step_y": sy}
+				var built := StrataContributions.build(layer, "axes", [f])
+				check(built.ok, "signed/transposed axes on the same lattice are accepted")
+				if not built.ok: continue
+				var data: StrataLayerData = built.contribution.data
+				var dense := data.read_dense(&"height", Vector2i(32, 40), Vector2i(3, 2))
+				var matches := true
+				for y in 2:
+					for x in 3:
+						var expected_owned := 0.0 if x == 0 and y == 0 else 1.0
+						matches = matches and dense.ownership.get_pixel(x, y).r == expected_owned
+						if expected_owned > 0: matches = matches and dense.image.get_pixel(x, y).r == 32 + x + 10 * (40 + y)
+				check(matches, "canonicalized field preserves world-space values and ownership")
+				check(before == values.get_data() + owned.get_data() and values.get_size() == size, "canonicalization never mutates input images")
+	var angled := field("height", Rect2i(10, 10, 2, 2), 1.0, "add")
+	angled.sample_step_x = Vector3(1, 0, 1).normalized()
+	angled.sample_step_y = Vector3(-1, 0, 1).normalized()
+	var rejected := StrataContributions.build(layer, "angled", [angled])
+	check(not rejected.ok and String(rejected.message).contains("1.000000 m axis-aligned"), "off-axis grids stay rejected with a formatted diagnostic")
+	layer.free()

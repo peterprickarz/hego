@@ -320,15 +320,37 @@ static func build(layer: StrataLayer, key: String, fields: Array, priority: int 
 		if total > StrataProcedural.MAX_SAMPLES: return _error("Contribution exceeds the sample budget")
 		var step_x: Vector3 = field.sample_step_x
 		var step_y: Vector3 = field.sample_step_y
-		if absf(step_x.x - spacing) > spacing * STEP_TOLERANCE or absf(step_x.z) > spacing * STEP_TOLERANCE or absf(step_y.z - spacing) > spacing * STEP_TOLERANCE or absf(step_y.x) > spacing * STEP_TOLERANCE:
-			return _error("Channel %s is not on the contribution lattice of %s (steps %s, %s; expected %.6g m axis-aligned)" % [name, layer.name, step_x, step_y, spacing])
+		var tolerance := spacing * STEP_TOLERANCE
+		var normal := absf(absf(step_x.x) - spacing) <= tolerance and absf(step_x.z) <= tolerance and absf(absf(step_y.z) - spacing) <= tolerance and absf(step_y.x) <= tolerance
+		var transposed := absf(absf(step_x.z) - spacing) <= tolerance and absf(step_x.x) <= tolerance and absf(absf(step_y.x) - spacing) <= tolerance and absf(step_y.z) <= tolerance
+		if not normal and not transposed:
+			return _error("Channel %s is not on the contribution lattice of %s (steps %s, %s; expected %.6f m axis-aligned)" % [name, layer.name, step_x, step_y, spacing])
 		var origin: Vector3 = field.sample_origin
+		var ownership: Image = field.get("ownership")
+		# Houdini heightfields commonly arrive with image columns along +Z and rows
+		# along +X. Signed axis permutations describe the same lattice, not a resample.
+		# Canonicalize with native Image operations, preserving unowned samples and inputs.
+		var reverse_x := (step_y.x if transposed else step_x.x) < 0.0
+		var reverse_y := (step_x.z if transposed else step_y.z) < 0.0
+		if transposed or reverse_x or reverse_y:
+			var x_end := step_x * (image.get_width() - 1)
+			var y_end := step_y * (image.get_height() - 1)
+			origin.x += minf(x_end.x, 0.0) + minf(y_end.x, 0.0)
+			origin.z += minf(x_end.z, 0.0) + minf(y_end.z, 0.0)
+			image = image.duplicate()
+			if ownership != null: ownership = ownership.duplicate()
+			for samples: Image in [image, ownership]:
+				if samples == null: continue
+				if transposed:
+					samples.rotate_90(CLOCKWISE)
+					samples.flip_x()
+				if reverse_x: samples.flip_x()
+				if reverse_y: samples.flip_y()
 		var logical := Vector2(origin.x - layer.contribution_origin.x, origin.z - layer.contribution_origin.y) / spacing
 		var index := logical.round()
 		if absf(logical.x - index.x) > ALIGNMENT_TOLERANCE or absf(logical.y - index.y) > ALIGNMENT_TOLERANCE: return _error("Channel %s origin is not on the contribution lattice of %s" % [name, layer.name])
 		if index.x < 0.0 or index.y < 0.0 or index.x + image.get_width() > 2147483647.0 or index.y + image.get_height() > 2147483647.0: return _error("Channel %s lies before the contribution origin of %s" % [name, layer.name])
 		var offset := Vector2i(index)
-		var ownership: Image = field.get("ownership")
 		for band in StrataProcedural.row_bands(image.get_size()):
 			var whole := band.size == image.get_size()
 			if not contribution.data.patch_dense(StringName(name), offset + band.position, image if whole else image.get_region(band), (ownership if whole else ownership.get_region(band)) if ownership != null else null):
