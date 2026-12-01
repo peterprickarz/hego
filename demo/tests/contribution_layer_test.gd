@@ -167,6 +167,22 @@ func composition(scene: Node3D) -> void:
 	check(restored.ok and unowned.ok and not rivers.contributions.has("RiverB"), "a result owning no sample is an empty contribution")
 	check(not rivers.procedural_fields.has("height") or rivers.procedural_fields["height"].data.get_owned_tiles(&"height") == [Vector2i(0, 0)], "the merged height keeps only A's tile")
 
+	# Lifecycle: disable keeps the contribution but restores the terrain; a recook keeps it disabled;
+	# replace() puts back an earlier state (undo) or removes it (null).
+	var with_a := merged(rivers, "height", Rect2i(0, 0, 256, 256))
+	var before_disable: StrataContribution = rivers.contributions["RiverA"]
+	var disabled := StrataContributions.set_enabled(rivers, "RiverA", false)
+	check(disabled.ok and rivers.contributions.has("RiverA") and not rivers.contributions["RiverA"].enabled and is_equal_approx(height(terrain, 130.5, 130.5), 10.0), "a disabled contribution stays but restores the terrain below")
+	var recooked := contribute(a, rivers, river(Rect2i(120, 120, 30, 30), -2.0, 0.3))
+	check(recooked.ok and not rivers.contributions["RiverA"].enabled and is_equal_approx(height(terrain, 130.5, 130.5), 10.0), "a recook keeps a disabled contribution disabled")
+	check(StrataContributions.set_enabled(rivers, "RiverA", true).ok and merged(rivers, "height", Rect2i(0, 0, 256, 256)) == with_a, "enabling it again restores the merge byte for byte")
+	var revision_now: int = rivers.contributions["RiverA"].revision
+	check(contribute(a, rivers, river(Rect2i(60, 60, 10, 10), -9.0, 0.3)).ok and not is_equal_approx(height(terrain, 130.5, 130.5), 8.0), "a further cook moves A")
+	var undone := StrataContributions.replace(rivers, "RiverA", before_disable)
+	check(undone.ok and merged(rivers, "height", Rect2i(0, 0, 256, 256)) == with_a and rivers.contributions["RiverA"].revision > revision_now, "replace() restores an earlier contribution as a new revision (undo)")
+	check(not StrataContributions.replace(rivers, "RiverA", rivers.contributions["RiverC"] if rivers.contributions.has("RiverC") else StrataContribution.new()).ok, "replace() refuses a contribution of another key")
+	check(StrataContributions.replace(rivers, "Temp", null).ok, "replace() with null is a removal (a no-op for a missing key)")
+
 	# Priority and sum rules.
 	var low := contribute(a, rivers, [field("tag", Rect2i(0, 0, 4, 4), 1.0, "replace"), field("flow", Rect2i(0, 0, 4, 4), 2.0, "replace")], [], {"priority": 5}, "TagLow")
 	var high := contribute(b, rivers, [field("tag", Rect2i(2, 2, 4, 4), 2.0, "replace"), field("flow", Rect2i(2, 2, 4, 4), 3.0, "replace")], [], {"priority": 1}, "TagHigh")
@@ -264,27 +280,36 @@ func persistence(scene: Node3D) -> void:
 	await process_frame
 	check(contribute(a, rivers, river(Rect2i(10, 10, 40, 40), -2.0, 0.5)).ok and contribute(b, rivers, river(Rect2i(300, 300, 40, 40), -3.0)).ok, "two saved contributions")
 	var folder := StrataStorage.contributions_directory(terrain, rivers)
-	var a_path := folder.path_join(StrataStorage.contribution_file_name("SavedA"))
-	var b_path := folder.path_join(StrataStorage.contribution_file_name("SavedB"))
 	var manifest_path := StrataStorage.contribution_manifest_path(terrain, rivers)
-	check(FileAccess.file_exists(a_path) and FileAccess.file_exists(b_path) and FileAccess.file_exists(manifest_path), "each contributor has a file and the set a manifest")
+	var a_path: String = rivers.contributions["SavedA"].resource_path
+	var b_path: String = rivers.contributions["SavedB"].resource_path
+	check(a_path.get_base_dir() == folder and FileAccess.file_exists(a_path) and FileAccess.file_exists(b_path) and FileAccess.file_exists(manifest_path), "each contributor revision has its own file and the set a manifest")
 	check(not FileAccess.file_exists(StrataStorage.field_path(terrain, rivers, "height")), "the merged channel is never serialized")
 	var a_bytes := _bytes(a_path)
 	check(contribute(b, rivers, river(Rect2i(310, 300, 40, 40), -3.0)).ok, "B recooks")
-	check(_bytes(a_path) == a_bytes and rivers.contributions["SavedA"].saved_revision == 1 and rivers.contributions["SavedB"].saved_revision == 2, "only the changed contributor's file is rewritten")
+	var b2_path: String = rivers.contributions["SavedB"].resource_path
+	check(_bytes(a_path) == a_bytes and rivers.contributions["SavedA"].resource_path == a_path and rivers.contributions["SavedB"].saved_revision == 2, "the other contributor's file is untouched")
+	check(b2_path != b_path and FileAccess.file_exists(b2_path) and not FileAccess.file_exists(b_path), "a new revision gets a new file; the superseded one is removed after the manifest moved on")
 	var manifest: Dictionary = JSON.parse_string(FileAccess.get_file_as_string(manifest_path))
-	check(int(manifest.contributions.SavedB.revision) == 2 and int(manifest.contributions.SavedA.revision) == 1 and int(manifest.format_version) == StrataStorage.CONTRIBUTION_FORMAT, "the manifest records each contributor's revision")
+	check(int(manifest.contributions.SavedB.revision) == 2 and String(manifest.contributions.SavedB.file) == b2_path.get_file() and int(manifest.contributions.SavedA.revision) == 1 and int(manifest.format_version) == StrataStorage.CONTRIBUTION_FORMAT, "the manifest records each contributor's file and revision")
+	var disk_height := merged(rivers, "height", Rect2i(0, 0, 512, 512))
 
-	# A failed contributor write keeps the previous file and manifest.
-	var blocker := ProjectSettings.globalize_path(b_path.get_basename() + StrataStorage.TEMPORARY_SUFFIX)
+	# A failed manifest publication: the new revision stays in memory, unsaved; disk keeps the
+	# previous generation, and the file written for the new revision is removed again.
+	var blocker := ProjectSettings.globalize_path(manifest_path + "~")
 	DirAccess.make_dir_absolute(blocker)
-	var b_file := _bytes(b_path)
 	var manifest_text := FileAccess.get_file_as_string(manifest_path)
+	var files_before := DirAccess.get_files_at(folder)
 	var blocked := contribute(b, rivers, river(Rect2i(320, 300, 40, 40), -3.0))
-	check(blocked.ok and String(blocked.message).contains("not saved") and rivers.procedural_status.contains("NOT SAVED"), "a failed save is reported, the publication stands")
-	check(_bytes(b_path) == b_file and FileAccess.get_file_as_string(manifest_path) == manifest_text, "the previous file and manifest are kept")
+	check(blocked.ok and String(blocked.message).contains("not saved") and rivers.procedural_status.contains("NOT SAVED") and rivers.contributions["SavedB"].revision == 3 and rivers.contributions["SavedB"].saved_revision != 3, "a failed save is reported, the newer publication stays in memory as unsaved")
+	check(FileAccess.get_file_as_string(manifest_path) == manifest_text and DirAccess.get_files_at(folder) == files_before and _bytes(a_path) == a_bytes and FileAccess.file_exists(b2_path), "the previous manifest and every file it names are kept; no unpublished file remains")
+	var previous := make_terrain(scene, 512.0, STORAGE, rivers.layer_id)
+	await process_frame
+	check((previous.rivers as StrataLayer).contributions.size() == 2 and (previous.rivers as StrataLayer).contributions.SavedB.revision == 2 and merged(previous.rivers, "height", Rect2i(0, 0, 512, 512)) == disk_height, "a reload after the failure gets the previous valid generation")
+	previous.terrain.free()
 	DirAccess.remove_absolute(blocker)
-	check(StrataStorage.save_layers(terrain).ok and int((JSON.parse_string(FileAccess.get_file_as_string(manifest_path)) as Dictionary).contributions.SavedB.revision) == 3, "saving the layers writes the contributor that was not saved")
+	check(StrataStorage.save_layers(terrain).ok and int((JSON.parse_string(FileAccess.get_file_as_string(manifest_path)) as Dictionary).contributions.SavedB.revision) == 3 and rivers.contributions["SavedB"].saved_revision == 3, "saving the layers publishes the unsaved revision")
+	check(_bytes(a_path) == a_bytes and not FileAccess.file_exists(b2_path), "the retry rewrites only the unsaved contributor")
 
 	var reference_height := merged(rivers, "height", Rect2i(0, 0, 512, 512))
 	var reference_mask := merged(rivers, "mask", Rect2i(0, 0, 512, 512))
@@ -304,11 +329,24 @@ func persistence(scene: Node3D) -> void:
 	var props := {}
 	for property in reloaded.get_property_list(): props[property.name] = property.usage
 	check(not (int(props.procedural_fields) & PROPERTY_USAGE_STORAGE) and not (int(props.contributions) & PROPERTY_USAGE_STORAGE), "with storage, neither the merged result nor the contributions are saved in the scene")
+	check(StrataStorage.save_procedural_fields(again.terrain, reloaded).ok and not FileAccess.file_exists(StrataStorage.field_path(again.terrain, reloaded, "height")), "save_procedural_fields routes a contribution layer to its contributions")
 	check(contribute(a, reloaded, river(Rect2i(10, 10, 40, 40), -2.0, 0.5)).ok and contribute(b, reloaded, river(Rect2i(320, 300, 40, 40), -3.0)).ok and not reloaded.procedural_stale, "recooking every contributor makes the layer current")
+	var last_b: String = reloaded.contributions["SavedB"].resource_path
 	again.terrain.free()
 
+	# A manifest whose revision does not match its file is refused, not silently accepted.
+	var good_manifest := FileAccess.get_file_as_string(manifest_path)
+	var tampered: Dictionary = JSON.parse_string(good_manifest)
+	tampered.contributions.SavedA.revision = int(tampered.contributions.SavedA.revision) + 1
+	var writer := FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(JSON.stringify(tampered)); writer.close()
+	var mismatched := make_terrain(scene, 512.0, STORAGE, rivers_id)
+	await process_frame
+	check((mismatched.rivers as StrataLayer).contributions.is_empty() and (mismatched.rivers as StrataLayer).procedural_status.contains("not loaded"), "a revision mismatch between manifest and file fails the whole set")
+	mismatched.terrain.free()
+	writer = FileAccess.open(manifest_path, FileAccess.WRITE); writer.store_string(good_manifest); writer.close()
+
 	# Damaged storage: a missing contributor file loads nothing rather than a partial merge.
-	DirAccess.remove_absolute(ProjectSettings.globalize_path(b_path))
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(last_b))
 	var damaged := make_terrain(scene, 512.0, STORAGE, rivers_id)
 	await process_frame
 	check((damaged.rivers as StrataLayer).contributions.is_empty() and (damaged.rivers as StrataLayer).procedural_status.contains("missing"), "a missing contributor file fails the whole set loudly")
@@ -448,8 +486,10 @@ func identity_storage(scene: Node3D) -> void:
 	check(contribute(a, rivers, river(Rect2i(10, 10, 20, 20), -2.0)).ok and contribute(b, twin, river(Rect2i(100, 100, 20, 20), -3.0)).ok, "each layer takes a contribution")
 	var rivers_files := DirAccess.get_files_at(StrataStorage.contributions_directory(terrain, rivers))
 	var twin_files := DirAccess.get_files_at(StrataStorage.contributions_directory(terrain, twin))
-	check(StrataStorage.contributions_directory(terrain, rivers) != StrataStorage.contributions_directory(terrain, twin) and rivers_files.has(StrataStorage.contribution_file_name("IdA")) and twin_files.has(StrataStorage.contribution_file_name("IdB")), "same-named layers keep separate contributor files")
-	check(contribute(a, rivers, river(Rect2i(12, 10, 20, 20), -2.0)).ok and DirAccess.get_files_at(StrataStorage.contributions_directory(terrain, twin)).has(StrataStorage.contribution_file_name("IdB")), "saving one layer never deletes the other's files")
+	var rivers_file: String = rivers.contributions.IdA.resource_path.get_file()
+	var twin_file: String = twin.contributions.IdB.resource_path.get_file()
+	check(StrataStorage.contributions_directory(terrain, rivers) != StrataStorage.contributions_directory(terrain, twin) and rivers_files.has(rivers_file) and twin_files.has(twin_file), "same-named layers keep separate contributor files")
+	check(contribute(a, rivers, river(Rect2i(12, 10, 20, 20), -2.0)).ok and DirAccess.get_files_at(StrataStorage.contributions_directory(terrain, twin)).has(twin_file), "saving one layer never deletes the other's files")
 	var reference := merged(rivers, "height", Rect2i(0, 0, 256, 256))
 	var rivers_id := rivers.layer_id
 	var twin_id := twin.layer_id
@@ -541,4 +581,20 @@ func dependency_registry(scene: Node3D) -> void:
 	check(StrataProcedural.begin_transaction(p, "P", [{"layer": gen}], [p_rivers]).ok, "after the rejection the rejected cook's reads are gone (no false cycle)")
 	var q_rivers := StrataProcedural.create_snapshot(rivers, "cumulative", {"channels": ["height"], "spacing": 8.0})
 	check(not StrataProcedural.begin_transaction(q, "Q", [{"layer": gen2}], [q_rivers]).ok, "the committed contribution's reads still close a real cycle")
+	# Lifecycle restoration must preserve the committed graph, discard a superseded cook's
+	# reads, and refuse an undo that would introduce a new cycle.
+	var saved: StrataContribution = rivers.contributions.K
+	check(StrataProcedural.begin_transaction(p, "P", [{"layer": gen}], []).ok, "P drops its reads for the restore fixture")
+	reads_gen = StrataProcedural.create_snapshot(gen, "raw", {"channels": ["height"]})
+	var superseded := StrataContributions.begin(k, "K", [rivers], [reads_gen])
+	check(superseded.ok and StrataContributions.replace(rivers, "K", saved).ok, "restore supersedes a pending cook")
+	p_rivers = StrataProcedural.create_snapshot(rivers, "cumulative", {"channels": ["height"], "spacing": 8.0})
+	check(StrataProcedural.begin_transaction(p, "P", [{"layer": gen}], [p_rivers]).ok, "restore drops the superseded cook's pending reads")
+	check(not StrataContributions.commit(superseded, [{"layer_id": rivers.layer_id, "fields": river(Rect2i(10, 10, 8, 8), -3.0)}]).ok, "the superseded cook cannot publish after restore")
+	check(StrataContributions.remove(rivers, "K").ok and StrataContributions.replace(rivers, "K", saved).ok, "undo restores a removed contribution")
+	q_rivers = StrataProcedural.create_snapshot(rivers, "cumulative", {"channels": ["height"], "spacing": 8.0})
+	check(not StrataProcedural.begin_transaction(q, "Q", [{"layer": gen2}], [q_rivers]).ok, "undo restores the removed contribution's committed dependencies")
+	check(StrataContributions.remove(rivers, "K").ok, "remove the contribution before introducing a new dependency")
+	q_rivers = StrataProcedural.create_snapshot(rivers, "cumulative", {"channels": ["height"], "spacing": 8.0})
+	check(StrataProcedural.begin_transaction(q, "Q", [{"layer": gen2}], [q_rivers]).ok and not StrataContributions.replace(rivers, "K", saved).ok and not rivers.contributions.has("K"), "an undo that now closes a cycle is refused without restoring samples")
 	terrain.free(); k.free(); p.free(); q.free()

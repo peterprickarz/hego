@@ -245,6 +245,19 @@ static func contributor_key(host: Node, layers: Array = []) -> String:
 	return key
 
 
+## Removes every contribution [param host] made under the scene of [param root] (or the host's
+## scene), restoring what they covered. Call it from the user action that deletes or retires a
+## producer, never from the node leaving the tree: closing or switching a scene does that too.
+## For undo, keep [code]entry.layer.contributions[entry.key][/code] from
+## [method contributions_of] first and put it back with [method StrataContributions.replace].
+## Returns the results per removed contribution.
+static func retire(host: Node, root: Node = null) -> Array:
+	var results: Array = []
+	for entry in contributions_of(host, root):
+		results.append(StrataContributions.remove(entry.layer, entry.key))
+	return results
+
+
 ## The contributions [param host] made: [code][{layer, key}][/code] over the scene under
 ## [param root].
 static func contributions_of(host: Node, root: Node = null) -> Array:

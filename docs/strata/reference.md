@@ -104,7 +104,9 @@ same contributor, a target that is also an input, a changed lattice or rule set,
 invalid volume rejects it, and the previous contribution and merged result stay. Cooks by
 other contributors do not make it stale. For cycle detection a contribution layer reads what
 its committed contributions read plus what its cooks in flight read; a rejected or stale cook
-drops its own reads, and the contributor's last committed reads stay. A contribution layer cannot be the target of an
+drops its own reads, and the contributor's last committed reads stay. Restoring a contribution
+for undo replaces its committed reads and drops its superseded cook's pending reads; an undo
+that would introduce a dependency cycle is refused. A contribution layer cannot be the target of an
 ordinary (complete-field) publication, and a cook cannot target both kinds of layer. The
 layer is stale while any contribution is; contributions loaded from disk are stale until
 their producers cook again.
@@ -112,8 +114,8 @@ their producers cook again.
 The editor preview is told which tiles changed, in which channels
 (`StrataEditorPreview.refresh_areas`, once per terrain for a commit to several of its layers),
 and recomposes only those parts of the regions, far levels and coarse maps; untouched regions
-keep their cache. The runtime bake is not updated
-incrementally: a contribution marks the published bake stale and the next bake is a full one.
+keep their cache. The runtime bake is told too; see
+[Local runtime updates](#local-runtime-updates).
 
 `StrataContributions.begin(host, key, layers, inputs, context)` and `commit(ticket, results)`
 are the scripting API (the results have the shape `StrataProcedural.commit_fields` takes);
@@ -121,6 +123,61 @@ HEGo publishes through them automatically, see [Strata and Houdini](houdini.md#s
 A `raw` snapshot of a contribution layer covers just the rectangle its contributions own, at
 its lattice position, so a small contribution far from `contribution_origin` stays a small
 input.
+
+Merging happens in `StrataLayerData.merge_tiles`, which takes plain index-lattice resources: it
+does not know physical lattices and merges whatever it is given. Lattice alignment (spacing,
+origin, axis alignment) is the caller's contract, which `StrataContributions` enforces before any
+merge; call `merge_tiles` directly only with sources on the target's own index lattice.
+
+### Lifecycle
+
+Contributions change only through `StrataContributions`; producers leaving the tree never
+remove them (closing or switching a scene does that too). The caller decides:
+
+| Call | Effect |
+| --- | --- |
+| `remove(layer, key)` | removes the contribution and restores what it covered; a cook of it in flight becomes stale |
+| `set_enabled(layer, key, enabled)` | keeps a contribution stored but out of the merge (recooks keep it disabled) |
+| `replace(layer, key, contribution)` | puts back an earlier `StrataContribution` (or removes it for `null`) as a new revision: for undo, keep `layer.contributions.get(key)` before a change and pass it back |
+| `HEGoStrataOutput.retire(host)` | removes every contribution an HEGo node made, for the user action that deletes the node |
+
+## Local runtime updates
+
+A published bake can take a local change without a full bake. `StrataTerrain3D.update_runtime_regions(areas, options)`
+(or `StrataBake.update_regions`) recomposes only the bake regions whose maps sample within
+reach of `areas` (terrain-local rectangles of changed samples): each area grown by (apron + 1)
+texels of the most coarsely scaled map, which covers normals and cell masks. A region is
+recomposed whole with the full bake's own composition, mips and validation, so it equals a full
+bake; the coarse maps are re-stitched from those regions only, and extrema are updated. Every
+other region keeps its object, its file and its resident state.
+
+Contribution commits record their changed areas on the terrain. `publish_runtime_changes()`
+publishes them; with `runtime_local_updates` on (Runtime group) each commit publishes at once.
+Publishing *claims* the recorded layers: when nothing else changed since the bake, the bake is
+current afterwards. Any other edit (a painted layer, a disabled layer, a reorder) keeps it
+stale until a full bake, even though the regions were updated. Options: `claim_layers`,
+`max_regions` (refuse above that many regions) and `allow_stale_procedural`.
+
+A local update is refused, asking for a full bake, when the bake predates local updates, used
+precompiled heights or explicit cell masks, or the spec a full bake would now produce (bounds,
+spacing, region size, maps, material channels, macro) differs from the bake's. It never turns
+into a full bake on its own; the report says how many of how many regions it recomposed.
+
+With a storage directory, new, uniquely named region files are written first and the runtime
+manifest is replaced last (one rename); superseded files are deleted only afterwards. A failure
+removes the new files and keeps the previous bake in memory and on disk. Embedded bakes are
+updated in memory (and saved whole when they live in the storage directory).
+
+Followers react to `StrataTerrain3D.runtime_regions_updated(regions, areas, coarse_changed)`:
+
+| Follower | Refresh |
+| --- | --- |
+| `StrataRegionStreamer` | rebinds the updated regions it holds into their slots and replaces the coarse maps; a threaded load of an old file is discarded and loaded again |
+| `StrataCollision` | rebuilds only the resident chunks over the updated regions (new shapes built before any is swapped) |
+| `StrataNavigation` | rebakes only the resident tiles over them; tracked navigation releases them and its next tracking step bakes them again |
+
+A `StrataRenderer` configured from runtime data without a streamer is not refreshed; bind
+regions through a streamer.
 
 ## Layer and terrain state
 
@@ -669,16 +726,24 @@ With a `storage_directory`, a terrain keeps
 All are binary `.res` resources, written through a temporary `<name>~.res` file.
 
 A contribution layer stores no merged channel. `contributions/<layer_id>/` holds one
-`StrataContribution` file per contributor (named after its key plus a hash of it) and
-`manifest.json` (format version, layer identity, lattice, rules, and each contributor's file
-and revision). The directory is named after the layer's persistent `layer_id`, not its node
-name, because the contributions are not saved in the scene: renaming the layer keeps them,
-and two layers whose names map to one file name never share or delete each other's files.
-A commit writes only the changed contributor's file, then the manifest; a contributor's file
-is deleted only after a manifest without it was written. A failed write keeps the previous
-files. On load the manifest must name the layer's identity and match its lattice and rules, every listed file must
-load, and the merged result is rebuilt from them; otherwise the layer loads no contributions
-and says why.
+`StrataContribution` file per contributor revision (named after its key, a hash of it, the
+revision and a random token) and `manifest.json` (format version, layer identity, lattice,
+rules, and each contributor's file and revision). The directory is named after the layer's
+persistent `layer_id`, not its node name: renaming the layer keeps its contributions, and two
+layers whose names map to one file name never share or delete each other's files.
+A file is written once and never replaced. A commit writes
+the changed contributor's new file, then replaces the manifest in one rename, and only then
+deletes files the manifest no longer names. If either write fails, the new file is removed and
+the previous manifest and its files stay: a reload gets the previous generation, while the
+newer result stays in memory marked unsaved until a later save succeeds. On load the manifest
+must name the layer's identity and match its lattice and rules, and every listed file must exist, name its
+contributor and hold exactly the revision the manifest records; otherwise the layer loads no
+contributions and says why. `StrataStorage.save_procedural_fields` saves a contribution layer's
+contributions, never its merged result.
+
+A local runtime update names new region files (`region_<i>_<j>.u<revision>.<token>.res`, with
+`.lod.res`) in the manifest's `region_files`; a full bake replaces all of them with
+`region_<i>_<j>.res`.
 
 ## Limits
 

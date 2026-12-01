@@ -181,9 +181,13 @@ cooks, also when the original was renamed or moved before it was duplicated: in 
 that cooked it the original is known by instance, and after a reload the editor binds each
 contribution to the one node carrying its identity. If two nodes carry one identity and
 neither can be told to be the original, their cooks are refused (the contribution stays)
-until the copy's `hegostrata_contributor_id` metadata is cleared. An explicit-empty result removes the node's contribution; deleting a node does
-**not** remove its contribution on its own; call
-`StrataContributions.remove(layer, key)` (the key is the node's metadata value) to retire it.
+until the copy's `hegostrata_contributor_id` metadata is cleared. An explicit-empty result
+removes the node's contribution. Deleting a node does
+**not** remove its contribution on its own (a scene unload removes nodes too); the action that
+deletes a producer calls `HEGoStrataOutput.retire(host)`, or
+`StrataContributions.remove(layer, key)` with the node's metadata value as key. For a quick
+runtime turnaround turn on the terrain's `runtime_local_updates`: each cook then updates only
+the bake regions it reaches (see [Local runtime updates](reference.md#local-runtime-updates)).
 A cook targets either contribution layers or ordinary procedural layers, never both.
 
 ## Set it up in Godot

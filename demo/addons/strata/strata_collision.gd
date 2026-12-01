@@ -136,6 +136,48 @@ func _bind_terrain() -> void:
 	_terrain = parent
 	if data == null: data = parent.get("runtime_data")
 	if not parent.is_connected(&"runtime_data_changed", _on_terrain_bake): parent.connect(&"runtime_data_changed", _on_terrain_bake)
+	if parent.has_signal(&"runtime_regions_updated") and not parent.is_connected(&"runtime_regions_updated", _on_terrain_regions): parent.connect(&"runtime_regions_updated", _on_terrain_regions)
+
+func _on_terrain_regions(regions: Array, _areas: Array, _coarse_changed: bool) -> void:
+	if not is_instance_valid(_terrain) or _terrain.get("runtime_data") != data: return
+	var refreshed := refresh_runtime_regions(regions)
+	if not refreshed.get("ok", false): push_warning("StrataCollision: updated regions could not be rebuilt; previous chunks retained: " + String(refreshed.get("message", "")))
+
+## A local update replaced [param regions] of [member data] in place: rebuilds exactly the
+## resident chunks whose samples (with the one-cell apron concave chunks carry) lie in those
+## regions. All new shapes are built before any is swapped; on failure the previous chunks stay.
+## Chunks elsewhere, and non-resident chunks, are untouched. {ok, rebuilt, resident}.
+func refresh_runtime_regions(regions: Array) -> Dictionary:
+	if data == null or _chunks.is_empty(): return {"ok": true, "rebuilt": 0, "resident": _chunks.size()}
+	if not is_transform_valid(): return _reject("Terrain collision supports translation and yaw with unit scale only")
+	var started := Time.get_ticks_usec()
+	var affected: Array[Vector2i] = []
+	for key: Vector2i in _chunks:
+		var cells: Rect2i = get_chunk_cells(key)
+		var samples := Rect2i(cells.position - Vector2i.ONE, cells.size + Vector2i(3, 3))
+		for xy: Vector2i in regions:
+			if samples.intersects(Rect2i(xy * data.cells, Vector2i.ONE * (data.cells + 1))):
+				affected.append(key)
+				break
+	var built: Dictionary = {}
+	for key in affected:
+		var chunk := _build_chunk(key)
+		if chunk.is_empty():
+			for entry in built.values():
+				if entry.body != null: entry.body.free()
+			return _reject("Collision chunk %s could not be rebuilt" % key)
+		built[key] = chunk
+	for key in built:
+		var old: Dictionary = _chunks[key]
+		if old.body != null and is_instance_valid(old.body): old.body.free()
+		var chunk: Dictionary = built[key]
+		if chunk.body != null: add_child(chunk.body)
+		_chunks[key] = chunk
+	_stats.region_refreshes = int(_stats.get("region_refreshes", 0)) + 1
+	_stats.last_refresh_chunks = built.size()
+	_stats.last_refresh_ms = (Time.get_ticks_usec() - started) / 1000.0
+	if not built.is_empty(): chunks_changed.emit()
+	return {"ok": true, "rebuilt": built.size(), "resident": _chunks.size(), "keys": affected}
 
 func _on_terrain_bake() -> void:
 	if not is_instance_valid(_terrain) or _terrain.get("runtime_data") == null: return

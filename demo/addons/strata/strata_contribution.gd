@@ -16,6 +16,9 @@ const FORMAT_VERSION := 1
 @export var key := ""
 ## Merge order for the [code]priority[/code] rule: higher wins; equal priorities order by key.
 @export var priority := 0
+## A disabled contribution is kept (and saved) but takes no part in the merge
+## (StrataContributions.set_enabled).
+@export var enabled := true
 ## How many times this contributor committed; written to the storage manifest as well.
 @export var revision := 0
 ## Path from the layer to the node that cooked this contribution, recorded by the commit.

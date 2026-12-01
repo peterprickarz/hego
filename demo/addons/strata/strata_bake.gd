@@ -22,6 +22,8 @@ static func stack_signature(terrain: StrataTerrain3D) -> Array:
 	return signature
 
 const DEFAULT_BATCH := 32
+## Version of StrataRuntimeData.bake_recipe this script writes and update_regions reads.
+const RECIPE_VERSION := 1
 const DEFAULT_MAX_DIRECTORY_BYTES := 64 * 1024 * 1024 * 1024
 ## The staging directory of a directory bake sits next to its target.
 const STAGING_SUFFIX := ".baking"
@@ -223,6 +225,13 @@ static func compile(terrain: StrataTerrain3D, options: Dictionary = {}) -> Dicti
 	data.channel_names = requested_channels
 	if (region_spec.maps as Dictionary).has(StrataRegions.MAP_MATERIAL_IDS):
 		data.material_channels = terrain.editor_material_channels.duplicate()
+	# Enough to rebuild this spec and recompose any region exactly as below (update_regions).
+	var spec_masks: Variant = mask_request if mask_request is bool else ((mask_request as Dictionary).duplicate(true) if mask_request is Dictionary and not (mask_request as Dictionary).has("token") else true)
+	var macro_request: Variant = options.get("macro", "auto")
+	data.bake_recipe = {"version": RECIPE_VERSION, "local_updatable": compiled.is_empty() and not masks.has("token") and options.get("holes") == null and options.get("nav_exclusions") == null,
+		"spacing": spacing, "region_cells": region_cells, "spacing_from_terrain": not options.has("spacing"), "cells_from_terrain": not options.has("region_cells"), "region_apron": region_apron, "mip_levels": mip_levels, "far_level": far_level, "coarse_max_side": coarse_max_side, "lod_level": lod_level,
+		"channels": requested_channels.duplicate(), "channel_formats": formats.duplicate(true), "nav_profiles": (profiles as Array).duplicate(true),
+		"spec_options": {"cell_masks": spec_masks, "macro": macro_request.duplicate(true) if macro_request is Dictionary else macro_request}, "mask_options": mask_options.duplicate(true)}
 	var embedded := {}
 	var extrema := PackedFloat64Array()
 	var nav_report := {}
@@ -487,6 +496,237 @@ static func bake(terrain: StrataTerrain3D, options: Dictionary = {}) -> Dictiona
 		return result
 	terrain.publish_runtime_data(result.data, result.signature)
 	return result
+
+# Local runtime updates ---------------------------------------------------------
+
+## Recomposes and publishes only the regions of the published bake that changes inside
+## [param areas] (terrain-local Rect2s of changed samples, already grown by their producer's
+## sample reach, such as StrataContributions' changed tiles) can reach, instead of baking the
+## whole terrain. Options:
+##   claim_layers: Array[StrataLayer] whose every change since the published bake lies inside
+##     [param areas] (StrataTerrain3D.publish_runtime_changes passes the contribution layers it
+##     recorded). Their state is then taken as published; any other change keeps the bake stale.
+##   allow_stale_procedural (false): as for compile().
+##   max_regions (0 = no limit): refuse when more regions would be recomposed; use a full bake.
+## A region is recomposed whole, through the same native composition, mips and validation as the
+## full bake, so it equals what a full bake would produce; every other region keeps its object,
+## files and (in the renderer, collision and navigation) its resident state. The selection
+## includes every region whose maps sample within reach of an area: the area grown by
+## (apron + 1) texels of the coarsest-scaled map (normals and cell masks read the apron). The
+## coarse maps are re-stitched from the recomposed regions only (each writes the part a full bake
+## gives it). Directory data gets new, uniquely named region files and its manifest is published
+## last (one rename); on any failure the new files are removed and the previous bake (in memory
+## and on disk) stays. Refused, asking for a full bake, when there is no published bake, the bake
+## predates recipes or used precompiled heights or explicit cell masks, or the terrain's current
+## spec (bounds, spacing, regions, maps, material channels, macro) differs from the bake's.
+## Emits StrataTerrain3D.runtime_regions_updated. Returns {ok, message, report} where report has
+## regions, region_count, total_regions, files_written, compose_ms, write_ms, total_ms, stale.
+static func update_regions(terrain: StrataTerrain3D, areas: Array, options: Dictionary = {}) -> Dictionary:
+	var started := Time.get_ticks_usec()
+	if not is_instance_valid(terrain) or not terrain.is_inside_tree() or not terrain.is_transform_valid():
+		return _error("A local runtime update needs a live terrain with translation/yaw and unit scale")
+	var data: StrataRuntimeData = terrain.runtime_data
+	if data == null: return _error("The terrain has no published bake; bake it first")
+	var recipe := data.bake_recipe
+	if int(recipe.get("version", 0)) != RECIPE_VERSION: return _error("The published bake predates local updates; a full bake is required")
+	if not bool(recipe.get("local_updatable", false)): return _error("The published bake used precompiled heights or explicit cell masks; a full bake is required")
+	var checked := data.validate()
+	if not checked.ok: return _error("The published bake is invalid (%s); a full bake is required" % checked.message)
+	var profiles: Array = recipe.get("nav_profiles", [])
+	var channels := PackedStringArray(recipe.get("channels", []))
+	# What a full bake of the same request would use now: settings the bake took from the terrain
+	# are read from the terrain again, so changing them asks for a full bake.
+	var spacing := terrain.region_spacing if bool(recipe.get("spacing_from_terrain", false)) else float(recipe.spacing)
+	var cells := StrataRegions.resolve_cells(terrain.region_cells, terrain.base_bounds, spacing) if bool(recipe.get("cells_from_terrain", false)) else int(recipe.region_cells)
+	var built := _build_spec(terrain, recipe.get("spec_options", {}), spacing, cells, int(recipe.region_apron), channels, recipe.get("channel_formats", {}), profiles)
+	if not built.ok: return _error("The bake spec cannot be rebuilt (%s); a full bake is required" % built.message)
+	var spec: Dictionary = built.spec
+	var published := data.get_spec()
+	if spec.bounds != published.bounds or float(spec.spacing) != float(published.spacing) or int(spec.cells) != int(published.cells) or int(spec.apron) != int(published.apron) or spec.maps != published.maps:
+		return _error("The terrain's region spec changed since the bake (bounds, spacing, regions or maps); a full bake is required")
+	if published.maps.has(StrataRegions.MAP_MATERIAL_IDS) and data.material_channels != terrain.editor_material_channels:
+		return _error("The terrain's material channels changed since the bake; a full bake is required")
+	if not options.get("allow_stale_procedural", false):
+		var stale := PackedStringArray()
+		for layer in terrain.get_layers():
+			if layer.enabled and layer.procedural and (layer.procedural_stale or (layer.procedural_fields.is_empty() and not layer.is_contribution_layer())):
+				stale.append(String(layer.name))
+		if not stale.is_empty():
+			return _error("Stale or uncooked procedural layers: %s. Recook them, or pass allow_stale_procedural." % ", ".join(stale))
+	var xys := regions_for_areas(published, areas)
+	var grid := data.grid
+	var report := {"regions": xys, "region_count": xys.size(), "total_regions": grid.x * grid.y, "files_written": 0, "check_ms": (Time.get_ticks_usec() - started) / 1000.0, "compose_ms": 0.0, "write_ms": 0.0, "followers_ms": 0.0, "total_ms": 0.0, "stale": terrain.is_runtime_bake_stale()}
+	if xys.is_empty():
+		report.total_ms = (Time.get_ticks_usec() - started) / 1000.0
+		return {"ok": true, "message": "No region of the bake is within reach of the changes", "report": report}
+	var limit := int(options.get("max_regions", 0))
+	if limit > 0 and xys.size() > limit:
+		return _error("The changes reach %d of %d regions, above max_regions %d; bake the terrain instead" % [xys.size(), grid.x * grid.y, limit])
+	var signature := stack_signature(terrain)
+	var compose_options := {"channels": channels, "nav_profiles": profiles, "sources": {}, "mask_options": recipe.get("mask_options", {})}
+	var composer := StrataRegions._compose_class()
+	if composer == null: return _error("Region composition needs the Strata editor-side addon")
+	var captured: Dictionary = composer.call("capture", terrain, null, published, compose_options)
+	if not captured.get("ok", false): return _error(String(captured.get("message", "Could not capture the terrain stack")))
+	compose_options["capture"] = captured
+	var composed := StrataRegions.compose_regions(terrain, null, published, xys, compose_options)
+	if not composed.ok: return _error(String(composed.message))
+	var fresh: Dictionary = composed.regions
+	var mip_levels := data.mip_levels
+	if mip_levels > 1:
+		var batch: Array[StrataRegionData] = []
+		for xy in xys: batch.append(fresh[xy])
+		var mip_task := func(index: int) -> void: StrataRegions.build_mips(batch[index], mip_levels)
+		if OS.has_feature("threads") and batch.size() > 1:
+			WorkerThreadPool.wait_for_group_task_completion(WorkerThreadPool.add_group_task(mip_task, batch.size(), -1, true, "StrataBake local mips"))
+		else:
+			for index in range(batch.size()): mip_task.call(index)
+	var scanned := {}
+	var extrema := data.region_extrema.duplicate()
+	for xy in xys:
+		var region: StrataRegionData = fresh[xy]
+		var valid := region.validate()
+		if not valid.ok or region.region != xy or not data._region_matches(region): return _error("Recomposed region %s does not match the bake: %s" % [xy, valid.get("message", "layout differs")])
+		var scan := StrataRuntimeData.scan_region(region, published)
+		if not scan.ok: return _error("Recomposed region %s: %s" % [xy, scan.message])
+		scanned[xy] = Vector2(scan.min, scan.max)
+		var index := (xy.y * grid.x + xy.x) * 2
+		extrema[index] = region.height_min
+		extrema[index + 1] = region.height_max
+	var global_min := INF
+	var global_max := -INF
+	for index in range(0, extrema.size(), 2):
+		global_min = minf(global_min, extrema[index])
+		global_max = maxf(global_max, extrema[index + 1])
+	var coarse_bytes := data.coarse_maps
+	if not data.coarse_maps.is_empty():
+		coarse_bytes = {}
+		for name in data.coarse_maps:
+			var image := data.coarse_image(name)
+			if image == null: return _error("Coarse map %s of the bake is malformed; a full bake is required" % name)
+			for xy in xys: _blit_owned_coarse(published, image, fresh[xy], name, data.coarse_level)
+			coarse_bytes[name] = image.get_data()
+	report.compose_ms = (Time.get_ticks_usec() - started) / 1000.0 - float(report.check_ms)
+	if stack_signature(terrain) != signature: return _error("Terrain stack changed while recomposing; local update rejected")
+	var update := {"regions": fresh, "scanned": scanned, "files": {}, "coarse_maps": coarse_bytes, "region_extrema": extrema, "height_min": global_min, "height_max": global_max, "bake_revision": data.bake_revision + 1}
+	var written := PackedStringArray()
+	var write_started := Time.get_ticks_usec()
+	if data.regions.is_empty():
+		if data.region_directory.is_empty(): return _error("The bake has neither embedded regions nor a region directory")
+		var token := Crypto.new().generate_random_bytes(4).hex_encode()
+		for xy in xys:
+			var stem := "region_%d_%d.u%d.%s" % [xy.x, xy.y, update.bake_revision, token]
+			var region: StrataRegionData = fresh[xy]
+			var jobs: Array = [[region, data.region_directory.path_join(stem + ".res")]]
+			var lod: StrataRegionData = region.partial_copy(data.lod_level) if data.lod_level > 0 and data.lod_level < mip_levels else null
+			if lod != null: jobs.append([lod, data.region_directory.path_join(stem + ".lod.res")])
+			for job in jobs:
+				var error := ResourceSaver.save(job[0], job[1], ResourceSaver.FLAG_COMPRESS)
+				if error != OK:
+					_remove_files(written)
+					return _error("Could not write %s (%s); the previous bake is kept" % [job[1], error_string(error)])
+				written.append(job[1])
+			update.files[xy] = stem
+	# The manifest file is replaced last, in one rename; until then the old one is authoritative.
+	var manifest_path := StrataStorage.runtime_data_path(terrain) if StrataStorage.has_storage(terrain) else ""
+	var saves_manifest := not manifest_path.is_empty() and data.resource_path == manifest_path
+	if saves_manifest and data.regions.is_empty():
+		var manifest := data.duplicate_runtime(false)
+		if manifest == null:
+			_remove_files(written)
+			return _error("Could not copy the published manifest; the previous bake is kept")
+		for xy in update.files: manifest.region_files[xy] = update.files[xy]
+		manifest.coarse_maps = coarse_bytes
+		manifest.region_extrema = extrema
+		manifest.height_min = global_min
+		manifest.height_max = global_max
+		manifest.bake_revision = update.bake_revision
+		var saved := StrataStorage._save_resources([{"resource": manifest, "path": manifest_path}])
+		if not saved.ok:
+			_remove_files(written)
+			return _error("Could not publish the runtime manifest (%s); the previous bake is kept" % saved.message)
+	report.files_written = written.size()
+	report.write_ms = (Time.get_ticks_usec() - write_started) / 1000.0
+	# Publication in memory.
+	var previous := {"regions": {}, "scanned": {}, "coarse_maps": data.coarse_maps, "region_extrema": data.region_extrema, "height_min": data.height_min, "height_max": data.height_max, "bake_revision": data.bake_revision}
+	if not data.regions.is_empty():
+		for xy in xys:
+			previous.regions[xy] = data.regions[xy]
+			previous.scanned[xy] = data._scanned_extrema.get(xy, data.region_extremum(xy))
+	var retired := data.apply_local_update(update)
+	if saves_manifest and not data.regions.is_empty():
+		# Embedded regions live inside the manifest file: it is saved whole (one rename) and the
+		# in-memory publication is reverted when that fails.
+		var embedded_saved := StrataStorage._save_resources([{"resource": data, "path": manifest_path}])
+		if not embedded_saved.ok:
+			data.apply_local_update(previous)
+			return _error("Could not publish the runtime manifest (%s); the previous bake is kept" % embedded_saved.message)
+	if saves_manifest: data.take_over_path(manifest_path)
+	if not data.region_directory.is_empty(): _sweep_region_files(data, retired)
+	var notify_started := Time.get_ticks_usec()
+	terrain.runtime_regions_published(xys, areas, not coarse_bytes.is_empty(), options.get("claim_layers", []))
+	report.followers_ms = (Time.get_ticks_usec() - notify_started) / 1000.0
+	report.stale = terrain.is_runtime_bake_stale()
+	report.total_ms = (Time.get_ticks_usec() - started) / 1000.0
+	return {"ok": true, "message": "Recomposed %d of %d regions" % [xys.size(), grid.x * grid.y], "report": report}
+
+## Regions of [param spec] whose maps can sample a point within [param areas]: each area grown by
+## (apron + 1) texels of the coarsest map scale (normals and cell masks read the apron and one
+## more sample), against the region bounds. Row-major order.
+static func regions_for_areas(spec: Dictionary, areas: Array) -> Array[Vector2i]:
+	var reach := 0.0
+	for name in spec.maps:
+		var description: Dictionary = spec.maps[name]
+		reach = maxf(reach, float(int(description.get("apron", spec.apron)) + 1) * float(int(description.get("scale", 1))) * float(spec.spacing))
+	var grid := StrataRegions.grid_size(spec)
+	var wanted := {}
+	for area: Rect2 in areas:
+		if not area.position.is_finite() or not area.size.is_finite(): continue
+		var grown := area.abs().grow(reach)
+		var extent := StrataRegions.extent(spec)
+		var origin: Vector2 = spec.bounds.position
+		var first := Vector2i(((grown.position - origin) / extent).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
+		var last := Vector2i(((grown.end - origin) / extent).floor()).clamp(Vector2i.ZERO, grid - Vector2i.ONE)
+		if grown.end.x < origin.x or grown.end.y < origin.y or grown.position.x > origin.x + extent * grid.x or grown.position.y > origin.y + extent * grid.y: continue
+		for y in range(first.y, last.y + 1):
+			for x in range(first.x, last.x + 1):
+				if StrataRegions.region_bounds(spec, Vector2i(x, y)).intersects(grown, true): wanted[Vector2i(x, y)] = true
+	var result: Array[Vector2i] = []
+	for y in range(grid.y):
+		for x in range(grid.x):
+			if wanted.has(Vector2i(x, y)): result.append(Vector2i(x, y))
+	return result
+
+## Places the part of a region's level core that a full bake's row-major stitch leaves to it:
+## its core without the shared east column and south row, which belong to the next region
+## unless the region is the last of its row or column.
+static func _blit_owned_coarse(spec: Dictionary, image: Image, region: StrataRegionData, name: String, level: int) -> void:
+	var description: Dictionary = spec.maps[name]
+	var placed := StrataRegions.coarse_placement(spec, region.region, description, level)
+	var source: Rect2i = placed.source
+	var grid := StrataRegions.grid_size(spec)
+	var size := source.size
+	if String(description.kind) == StrataRegions.KIND_SAMPLE:
+		if region.region.x + 1 < grid.x: size.x -= 1
+		if region.region.y + 1 < grid.y: size.y -= 1
+	image.blit_rect(region.get_image(name, level), Rect2i(source.position, size), placed.destination)
+
+static func _remove_files(paths: PackedStringArray) -> void:
+	for path in paths:
+		if FileAccess.file_exists(path): DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+
+## Deletes region files of [param data]'s directory no region refers to any more ([param retired]
+## first, then any other unreferenced region_ file such as one left by an interrupted update).
+## A file still being read (a stale threaded load) may refuse; it is swept by a later update or
+## replaced by the next full bake.
+static func _sweep_region_files(data: StrataRuntimeData, retired: PackedStringArray) -> void:
+	var referenced := data.referenced_region_files()
+	var folder := ProjectSettings.globalize_path(data.region_directory)
+	for path in retired:
+		if not referenced.has(path.get_file()) and FileAccess.file_exists(path): DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
+	for file in DirAccess.get_files_at(folder):
+		if file.begins_with("region_") and file.get_extension() == "res" and not referenced.has(file) and not data._stale_loads.has(data.region_directory.path_join(file)):
+			DirAccess.remove_absolute(folder.path_join(file))
 
 static func _check_compiled(terrain: StrataTerrain3D, compiled: Dictionary, resolution: Vector2i) -> Dictionary:
 	if not compiled.get("ok", false):

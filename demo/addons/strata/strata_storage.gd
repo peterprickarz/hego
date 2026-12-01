@@ -132,6 +132,9 @@ static func save_layer_data(terrain: StrataTerrain3D, layer: StrataLayer) -> Dic
 static func save_procedural_fields(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
 	if not has_storage(terrain):
 		return _error("This terrain has no storage directory")
+	# A contribution layer's merged result is derived and never serialized; its contributions are.
+	if layer.is_contribution_layer():
+		return save_contributions(terrain, layer)
 	var restored := layer.restore_scene_fields(true)
 	if restored != OK and restored != ERR_DOES_NOT_EXIST:
 		return _error("Could not restore all scene fields for %s. Storage was left intact." % layer.name)
@@ -344,67 +347,109 @@ static func contribution_manifest_path(terrain: StrataTerrain3D, layer: StrataLa
 	return contributions_directory(terrain, layer).path_join(CONTRIBUTION_MANIFEST)
 
 
-## A contributor's file name: its key made file-safe and shortened, plus a hash of the whole
-## key, so distinct keys never share a file.
-static func contribution_file_name(key: String) -> String:
+## The file name prefix of a contributor's revision: its key made file-safe and shortened, a
+## hash of the whole key (distinct keys never share a file) and the revision.
+static func contribution_file_prefix(key: String, revision: int) -> String:
 	var readable := key.validate_filename().replace(" ", "_").replace(".", "_").left(48)
-	return "%s_%s.res" % [readable, key.sha256_text().left(16)]
+	return "%s_%s.r%d." % [readable, key.sha256_text().left(16), revision]
 
 
-## Saves contributor [param key] of [param layer] (its file, or its removal) and the manifest.
-## Contributors without a current file are written too, so the manifest never lists a file
-## that is missing or older than the contribution it names.
+## A new file name for a contributor's revision: [method contribution_file_prefix] plus a random
+## token, so a write never touches a file any manifest (published or not) may name. Files are
+## written once and never replaced; a manifest stays valid until a newer one stops naming them.
+static func contribution_file_name(key: String, revision: int) -> String:
+	return contribution_file_prefix(key, revision) + Crypto.new().generate_random_bytes(4).hex_encode() + ".res"
+
+
+## Saves contributor [param key] of [param layer] (its new revision, or its removal) and the
+## manifest. Contributors whose current revision has no file yet are written too.
 static func save_contribution(terrain: StrataTerrain3D, layer: StrataLayer, key: String) -> Dictionary:
-	return _save_contribution_set(terrain, layer, [key])
+	return _save_contribution_set(terrain, layer)
 
 
-## Saves every contributor of [param layer] that has no current file, and the manifest.
+## Saves every contributor of [param layer] whose current revision has no file, and the manifest.
 static func save_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
-	return _save_contribution_set(terrain, layer, [])
+	return _save_contribution_set(terrain, layer)
 
 
-static func _save_contribution_set(terrain: StrataTerrain3D, layer: StrataLayer, keys: Array) -> Dictionary:
+## Publication order, so the manifest on disk is always a complete, loadable generation:
+## 1. every contributor revision the manifest will name and that has no file yet is written to a
+##    new, revision-specific file (temporary file, then rename; existing files are never
+##    overwritten);
+## 2. the manifest is replaced (temporary file, then rename): this single rename publishes the
+##    generation;
+## 3. only then are files no manifest entry names deleted (superseded revisions, removed
+##    contributors, temporaries).
+## A failure in 1 or 2 deletes the files written in 1 and leaves the previous manifest and every
+## file it names untouched, so a reload gets the previous generation. The in-memory result stays
+## and is reported unsaved; the next save writes it again.
+static func _save_contribution_set(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
 	if not has_storage(terrain):
 		return _error("This terrain has no storage directory")
 	var folder := contributions_directory(terrain, layer)
-	if layer.contributions.is_empty() and not FileAccess.file_exists(contribution_manifest_path(terrain, layer)):
+	var manifest_path := contribution_manifest_path(terrain, layer)
+	if layer.contributions.is_empty() and not FileAccess.file_exists(manifest_path):
 		return {"ok": true, "message": "Contribution layer %s has nothing to save" % layer.name, "saved": []}
 	var made := _ensure_directory(folder)
 	if not made.ok:
 		return made
-	var entries: Array = []
 	var listed := {}
+	var written: Array = []
 	for key in layer.contributions:
 		var contribution: StrataContribution = layer.contributions[key]
-		var path := folder.path_join(contribution_file_name(String(key)))
+		# A revision already published keeps its file (the path it took over when written or loaded).
+		var current := contribution.resource_path
+		if contribution.saved_revision == contribution.revision and current.get_base_dir() == folder and current.get_file().begins_with(contribution_file_prefix(String(key), contribution.revision)) and FileAccess.file_exists(current):
+			listed[String(key)] = {"file": current.get_file(), "revision": contribution.revision}
+			continue
+		var path := folder.path_join(contribution_file_name(String(key), contribution.revision))
 		listed[String(key)] = {"file": path.get_file(), "revision": contribution.revision}
-		if keys.has(String(key)) or contribution.saved_revision != contribution.revision or contribution.resource_path != path or not FileAccess.file_exists(path):
-			entries.append({"resource": contribution, "path": path})
-	var result := _save_resources(entries) if not entries.is_empty() else {"ok": true, "saved": []}
-	if not result.ok:
-		return result
-	for entry in entries:
-		(entry.resource as StrataContribution).saved_revision = (entry.resource as StrataContribution).revision
+		var stored := _store_new_file(contribution, path)
+		if not stored.ok:
+			_remove_all(PackedStringArray(written.map(func(entry: Dictionary) -> String: return entry.path)))
+			return stored
+		written.append({"resource": contribution, "path": path})
 	var manifest := {"format_version": CONTRIBUTION_FORMAT, "layer_id": layer.ensure_identity(), "spacing": layer.contribution_spacing, "origin": [layer.contribution_origin.x, layer.contribution_origin.y], "rules": layer.contribution_rules.duplicate(true), "contributions": listed}
-	var written := _write_text(contribution_manifest_path(terrain, layer), JSON.stringify(manifest, "\t", true))
-	if not written.ok:
-		return written
-	var saved: Array = result.saved
-	saved.append(contribution_manifest_path(terrain, layer))
-	# Files no manifest entry names any more: removed contributors and abandoned temporaries.
+	var published := _write_text(manifest_path, JSON.stringify(manifest, "\t", true))
+	if not published.ok:
+		_remove_all(PackedStringArray(written.map(func(entry: Dictionary) -> String: return entry.path)))
+		return published
+	var saved: Array = []
+	for entry in written:
+		var contribution: StrataContribution = entry.resource
+		contribution.saved_revision = contribution.revision
+		contribution.take_over_path(entry.path)
+		saved.append(entry.path)
+	saved.append(manifest_path)
 	var keep := {CONTRIBUTION_MANIFEST: true}
 	for key in listed: keep[listed[key].file] = true
 	for file in DirAccess.get_files_at(folder):
-		if not keep.has(file) and (file.get_extension() == "res" or file.ends_with(".json~")):
+		if not keep.has(file) and (file.get_extension() == "res" or file.ends_with("~")):
 			DirAccess.remove_absolute(ProjectSettings.globalize_path(folder.path_join(file)))
 			saved.append("removed " + folder.path_join(file))
 	_mark_scene_unsaved(terrain)
 	return {"ok": true, "message": "Saved %d contribution files" % saved.size(), "saved": saved}
 
 
+## Writes [param resource] to [param path], a file that does not exist yet, through a temporary
+## file. The resource's own path is not changed.
+static func _store_new_file(resource: Resource, path: String) -> Dictionary:
+	var temporary := path.get_basename() + TEMPORARY_SUFFIX
+	var error := ResourceSaver.save(resource, temporary, ResourceSaver.FLAG_COMPRESS)
+	if error != OK:
+		_remove_all(PackedStringArray([temporary]))
+		return _error("Could not write %s (%s); previous files kept" % [path, error_string(error)])
+	error = DirAccess.rename_absolute(ProjectSettings.globalize_path(temporary), ProjectSettings.globalize_path(path))
+	if error != OK:
+		_remove_all(PackedStringArray([temporary]))
+		return _error("Could not place %s (%s); previous files kept" % [path, error_string(error)])
+	return {"ok": true}
+
+
 ## Reads the saved contributor set of [param layer]: [code]{ok, contributions, message}[/code].
-## No manifest is an empty set. A manifest for another lattice or rule set, or an unreadable
-## contributor file, fails the whole set (the layer keeps none rather than a partial merge).
+## No manifest is an empty set. A manifest for another lattice or rule set, an entry whose file
+## is missing, unreadable, names another contributor or holds another revision than the manifest
+## records fails the whole set: the layer keeps none rather than a partial or mixed merge.
 static func load_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> Dictionary:
 	var path := contribution_manifest_path(terrain, layer)
 	if not FileAccess.file_exists(path):
@@ -421,12 +466,14 @@ static func load_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> 
 		return _error("%s was saved with other contribution rules" % path)
 	var folder := contributions_directory(terrain, layer)
 	var result := {}
-	var notes := PackedStringArray()
 	for key in parsed.contributions:
 		var entry: Variant = parsed.contributions[key]
 		var name := String(entry.get("file", "")) if entry is Dictionary else ""
-		if name.is_empty() or name.get_file() != name:
+		if name.is_empty() or name.get_file() != name or not entry.get("revision") is float:
 			return _error("Manifest entry %s is invalid" % key)
+		var revision := int(entry.revision)
+		if not name.begins_with(contribution_file_prefix(String(key), revision)) or name.get_extension() != "res":
+			return _error("Manifest entry %s names file %s, not the file of revision %d" % [key, name, revision])
 		var file := folder.path_join(name)
 		if not FileAccess.file_exists(file):
 			return _error("Contribution file %s is missing" % file)
@@ -438,14 +485,12 @@ static func load_contributions(terrain: StrataTerrain3D, layer: StrataLayer) -> 
 			return _error("%s: %s" % [file, checked.message])
 		if contribution.key != String(key):
 			return _error("%s names contributor %s, the manifest %s" % [file, contribution.key, key])
-		if contribution.revision != int(entry.get("revision", -1)):
-			# The contributor file was replaced but the manifest write after it failed. The file
-			# was renamed into place whole, so it is complete and wins.
-			notes.append("contributor %s file revision %d, manifest %d" % [key, contribution.revision, int(entry.get("revision", -1))])
+		if contribution.revision != revision:
+			return _error("%s holds revision %d, the manifest records %d" % [file, contribution.revision, revision])
 		contribution.saved_revision = contribution.revision
 		contribution.take_over_path(file)
 		result[String(key)] = contribution
-	return {"ok": true, "contributions": result, "message": "; ".join(notes)}
+	return {"ok": true, "contributions": result, "message": ""}
 
 
 static func _write_text(path: String, text: String) -> Dictionary:
@@ -468,9 +513,12 @@ static func _write_text(path: String, text: String) -> Dictionary:
 
 # ─────────────────────────────────────────────
 
-## Writes every resource to a temporary file, then renames them all into place and gives each
-## resource its final path. On any failure the temporaries are removed and the files already
-## at those paths are untouched.
+## Writes every resource to a temporary file, then renames them into place one by one and gives
+## each resource its final path. Each file is replaced atomically, but the set is not: a write
+## failure removes the temporaries and leaves every target untouched, while a rename failure
+## part-way leaves the files renamed before it replaced (the message says how many). Callers
+## that need a consistent set publish it through one final file instead (see
+## [method save_contribution]).
 static func _save_resources(entries: Array) -> Dictionary:
 	var temporaries := PackedStringArray()
 	for entry in entries:
