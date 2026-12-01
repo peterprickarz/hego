@@ -2,6 +2,14 @@
   "format_version": 1,
   "source_fingerprint": "bc7fda71f5036f5ad58494eee055d223ed7ebb0b30cf88f3aa48539a71dd19f1",
   "artifacts": {
+    "bin/libstrata.linux.template_debug.x86_64.so": {
+      "sha256": "dc8bea19f9e5bf357eff23e973703336f47d1bd60c81059d8c688bd76e645e67",
+      "build_context": "platform=linux,target=template_debug,arch=x86_64,profile=linux-compat,compiler=g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2);image=8761c0420e030f5b16c8af0de580f108d367260f3e5e143ba56389fe9bd84363,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
+    },
+    "bin/libstrata.linux.template_release.x86_64.so": {
+      "sha256": "89fe05e6414e11922b7210c169a3e62a9fecaea96b9c73d408ad9001ed9f6fd4",
+      "build_context": "platform=linux,target=template_release,arch=x86_64,profile=linux-compat,compiler=g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2);image=8761c0420e030f5b16c8af0de580f108d367260f3e5e143ba56389fe9bd84363,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
+    },
     "bin/strata.windows.template_debug.x86_64.dll": {
       "sha256": "0ad70f0e7e8024462cb744151eccf1b542938c908f4cdc737ef7730bab2bdfcf",
       "build_context": "platform=windows,target=template_debug,arch=x86_64,profile=host-msvc,compiler=MSVC 14.36.32532 (Visual Studio 2022 Community),godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
