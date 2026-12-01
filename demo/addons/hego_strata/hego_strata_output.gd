@@ -126,7 +126,10 @@ static func publish(host: Node, fields: Array, inputs: Array, host_signature: Di
 		if shared.size() != routed.targets.size():
 			return _refuse(host, fields, "A cook publishes either to contribution layers or to ordinary procedural layers, not both")
 		var context := {"guard": guard, "signature": host_signature, "priority": _priority_of(fields)}
-		var contribution := StrataContributions.begin(host, contributor_key(host, shared), shared, inputs, context)
+		var key := contributor_key(host, shared)
+		if key.is_empty():
+			return _refuse(host, fields, "Another node carries this node's contributor identity (%s) and the recorded producer cannot be resolved, so which one is the copy is unknown; clear that metadata on the copy" % String(host.get_meta(CONTRIBUTOR_META, "")))
+		var contribution := StrataContributions.begin(host, key, shared, inputs, context)
 		if not contribution.ok:
 			return _refuse(host, fields, contribution.message)
 		return StrataContributions.commit(contribution, routed.results)
@@ -207,27 +210,31 @@ static func producer_id(host: Node) -> String:
 ## The stable identity [param host] contributes under to contribution layers, kept in its
 ## metadata ([constant CONTRIBUTOR_META], saved with the scene). A host without one adopts the
 ## key of a contribution in [param layers] it cooked before (its scene was not saved after the
-## first cook), or gets a new random one. A duplicated host still carrying the original's key,
-## while the original is alive, gets a new one, so the copy never replaces the original's
-## contribution.
+## first cook), or gets a new random one. A duplicated host still carrying the original's key
+## gets a new one while the original is live in the tree, so the copy never replaces the
+## original's contribution: the original is found by instance in the session that cooked it
+## (renaming or moving it keeps it), else by the recorded path, else as the one node carrying the
+## key (see [method poll]). Returns "" when another live node carries the key and neither can be
+## told to be the original; the caller refuses the cook rather than guess.
 static func contributor_key(host: Node, layers: Array = []) -> String:
 	var key := String(host.get_meta(CONTRIBUTOR_META, ""))
 	if key.is_empty():
 		for layer: StrataLayer in layers:
 			for existing in layer.contributions:
-				var contribution: StrataContribution = layer.contributions[existing]
-				if contribution != null and not contribution.producer_path.is_empty() and layer.get_node_or_null(contribution.producer_path) == host:
+				if StrataContributions.producer_of(layer, layer.contributions[existing]) == host:
 					key = String(existing)
 					break
 			if not key.is_empty(): break
 	else:
 		for layer: StrataLayer in layers:
 			var contribution: StrataContribution = layer.contributions.get(key)
-			if contribution == null or contribution.producer_path.is_empty(): continue
-			var recorded := layer.get_node_or_null(contribution.producer_path)
-			if recorded != null and recorded != host:
+			if contribution == null: continue
+			var recorded := StrataContributions.producer_of(layer, contribution)
+			if recorded == host: continue
+			if recorded != null and recorded.is_inside_tree():
 				key = ""
 				break
+			if recorded == null and _key_holders(_scene_root(host), key).size() > 1: return ""
 	if key.is_empty(): key = Crypto.new().generate_random_bytes(16).hex_encode()
 	if String(host.get_meta(CONTRIBUTOR_META, "")) != key:
 		host.set_meta(CONTRIBUTOR_META, key)
@@ -245,9 +252,34 @@ static func contributions_of(host: Node, root: Node = null) -> Array:
 	if host == null or not host.is_inside_tree(): return result
 	_collect_layers(root if root != null else _scene_root(host), func(layer: StrataLayer):
 		for key in layer.contributions:
-			var contribution: StrataContribution = layer.contributions[key]
-			if contribution != null and not contribution.producer_path.is_empty() and layer.get_node_or_null(contribution.producer_path) == host:
+			if StrataContributions.producer_of(layer, layer.contributions[key]) == host:
 				result.append({"layer": layer, "key": String(key)}))
+	return result
+
+
+## Contributions whose producer [method poll] already tried to find by its key, by instance id.
+static var _searched: Dictionary = {}
+
+## The producer of contribution [param key] of [param layer]. One whose record no longer
+## resolves (it was renamed or moved since the scene was saved, and has not cooked in this
+## session) is bound once to the single live node carrying its contributor identity, so a later
+## duplicate of that node is told apart from it.
+static func _contribution_producer(layer: StrataLayer, key: String, contribution: StrataContribution) -> Node:
+	var producer := StrataContributions.producer_of(layer, contribution)
+	if producer != null or _searched.has(contribution.get_instance_id()): return producer
+	_searched[contribution.get_instance_id()] = true
+	var holders := _key_holders(_scene_root(layer), key)
+	if holders.size() != 1: return null
+	StrataContributions.bind_producer(contribution, holders[0])
+	return holders[0]
+
+
+## Nodes under [param root] whose contributor identity is [param key].
+static func _key_holders(root: Node, key: String) -> Array[Node]:
+	var result: Array[Node] = []
+	if root == null: return result
+	if String(root.get_meta(CONTRIBUTOR_META, "")) == key: result.append(root)
+	for child in root.get_children(): result.append_array(_key_holders(child, key))
 	return result
 
 
@@ -313,8 +345,9 @@ static func poll(root: Node) -> void:
 			if layer.is_contribution_layer():
 				for key in layer.contributions:
 					var contribution: StrataContribution = layer.contributions[key]
-					if contribution == null or contribution.stale or contribution.producer_signature.is_empty() or contribution.producer_path.is_empty(): continue
-					var producer := layer.get_node_or_null(contribution.producer_path) as HEGoNode3D
+					if contribution == null: continue
+					var producer := _contribution_producer(layer, String(key), contribution)
+					if contribution.stale or contribution.producer_signature.is_empty() or not producer is HEGoNode3D: continue
 					if producer != null and signature(producer) != contribution.producer_signature:
 						StrataContributions.mark_stale(layer, String(key), STALE_PRODUCER)
 			elif layer.procedural and not layer.procedural_stale and producer_changed(layer):

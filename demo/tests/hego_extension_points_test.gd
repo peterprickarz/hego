@@ -188,6 +188,18 @@ func run() -> void:
 	var copy := river_a.duplicate() as HEGoNode3D; copy.name = "RiverCopy"; scene.add_child(copy)
 	var copied := HEGoStrataOutput.publish(copy, [shared_volume(-4.0, Vector3(1, 0, 1))], [], HEGoStrataOutput.signature(copy))
 	check(copied.ok and shared.contributions.size() == 3 and String(copy.get_meta(HEGoStrataOutput.CONTRIBUTOR_META)) != key_a and merged.get_sample(&"height", Vector2i(0, 0)) == -3.0, "a duplicated host gets its own identity instead of replacing the original's contribution")
+	# Renamed and moved after cooking, then duplicated: the recorded path no longer names the
+	# original, which is still known by instance, so the copy gets its own identity again.
+	var holder := Node3D.new(); holder.name = "Holder"; scene.add_child(holder)
+	river_a.name = "RiverMoved"; river_a.reparent(holder)
+	var moved_copy := river_a.duplicate() as HEGoNode3D; moved_copy.name = "RiverMovedCopy"; scene.add_child(moved_copy)
+	var revision_a: int = shared.contributions[key_a].revision
+	var moved_copied := HEGoStrataOutput.publish(moved_copy, [shared_volume(-6.0, Vector3(5, 0, 5))], [], HEGoStrataOutput.signature(moved_copy))
+	var moved_key := String(moved_copy.get_meta(HEGoStrataOutput.CONTRIBUTOR_META))
+	check(moved_copied.ok and moved_key != key_a and shared.contributions.has(moved_key) and shared.contributions[key_a].revision == revision_a and StrataContributions.producer_of(shared, shared.contributions[key_a]) == river_a and merged.get_sample(&"height", Vector2i(0, 0)) == -3.0, "a copy of a renamed and moved host gets its own identity; the original keeps its contribution")
+	check(StrataContributions.remove(shared, moved_key).ok, "the copy's contribution is removed explicitly")
+	moved_copy.free()
+	river_a.reparent(scene); river_a.name = "RiverRenamed"; holder.free()
 	var empty_marker := {"name": "empty", "attrs": {HEGoStrataOutput.TARGET_ATTR: "../Terrain/Shared", HEGoStrataOutput.EMPTY_ATTR: 1, HEGoStrataOutput.ROLE_ATTR: "empty"}}
 	var emptied := HEGoStrataOutput.publish(river_b, [empty_marker], [], HEGoStrataOutput.signature(river_b))
 	check(emptied.ok and shared.contributions.size() == 2 and not merged.has_sample(&"height", Vector2i(3, 3)) and merged.get_sample(&"height", Vector2i(2, 2)) == -4.0, "an explicit-empty cook removes the host's contribution")
@@ -197,6 +209,24 @@ func run() -> void:
 	river_a.input_stash = [{"inputs": ["../Terrain/Source"], "settings": settings}]
 	HEGoStrataOutput.poll(scene)
 	check(shared.contributions[key_a].stale and shared.procedural_stale and HEGoStrataOutput.contributions_of(river_a).size() == 1, "the editor poll marks a contribution stale when its producer changed")
+	# After a reload nothing is known by instance; here the recorded path is stale too (renamed
+	# before saving). The poll binds the one node carrying the identity, so a later copy is still
+	# told apart from it.
+	var record: StrataContribution = shared.contributions[key_a]
+	record.producer_instance = 0; record.producer_path = NodePath("../../RenamedBeforeSaving")
+	HEGoStrataOutput.poll(scene)
+	check(StrataContributions.producer_of(shared, record) == river_a, "the poll binds the single node carrying a contribution's identity")
+	var late_copy := river_a.duplicate() as HEGoNode3D; late_copy.name = "LateCopy"; scene.add_child(late_copy)
+	var late := HEGoStrataOutput.publish(late_copy, [shared_volume(-7.0, Vector3(6, 0, 6))], [], HEGoStrataOutput.signature(late_copy))
+	check(late.ok and String(late_copy.get_meta(HEGoStrataOutput.CONTRIBUTOR_META)) != key_a and shared.contributions[key_a] == record, "a copy made after the reload gets its own identity")
+	# Unbound and carried by two nodes: neither can be told to be the original, so the cook is
+	# refused and the contribution stays.
+	record.producer_instance = 0
+	var twin := river_a.duplicate() as HEGoNode3D; twin.name = "Twin"; scene.add_child(twin)
+	var revision_before: int = record.revision
+	var ambiguous := HEGoStrataOutput.publish(twin, [shared_volume(-8.0)], [], HEGoStrataOutput.signature(twin))
+	check(not ambiguous.ok and String(twin.get_meta(HEGoStrataOutput.CONTRIBUTOR_META)) == key_a and shared.contributions[key_a] == record and record.revision == revision_before and merged.get_sample(&"height", Vector2i(0, 0)) == -3.0, "an ambiguous duplicate is refused instead of replacing the contribution")
+	twin.free(); late_copy.free()
 	copy.free(); river_a.free(); river_b.free()
 
 	scene.free()
