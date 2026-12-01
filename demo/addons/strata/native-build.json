@@ -1,21 +1,21 @@
 {
   "format_version": 1,
-  "source_fingerprint": "bc7fda71f5036f5ad58494eee055d223ed7ebb0b30cf88f3aa48539a71dd19f1",
+  "source_fingerprint": "e6c892dd07b0b4f74db1c9298cf10606cf7a5acb47bb0f99a4615ad5338035b2",
   "artifacts": {
     "bin/libstrata.linux.template_debug.x86_64.so": {
-      "sha256": "dc8bea19f9e5bf357eff23e973703336f47d1bd60c81059d8c688bd76e645e67",
+      "sha256": "45ba12fbd31a163f03bba6fd9f38a513574f12289d6e2559ffa9de8455c8a540",
       "build_context": "platform=linux,target=template_debug,arch=x86_64,profile=linux-compat,compiler=g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2);image=8761c0420e030f5b16c8af0de580f108d367260f3e5e143ba56389fe9bd84363,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/libstrata.linux.template_release.x86_64.so": {
-      "sha256": "89fe05e6414e11922b7210c169a3e62a9fecaea96b9c73d408ad9001ed9f6fd4",
+      "sha256": "74f3b38f95fc3c2ccaccac3597040f05bb441694555d2283cf7f3a600e90c588",
       "build_context": "platform=linux,target=template_release,arch=x86_64,profile=linux-compat,compiler=g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2);image=8761c0420e030f5b16c8af0de580f108d367260f3e5e143ba56389fe9bd84363,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/strata.windows.template_debug.x86_64.dll": {
-      "sha256": "0ad70f0e7e8024462cb744151eccf1b542938c908f4cdc737ef7730bab2bdfcf",
+      "sha256": "d04a7ce2a1c4194797fd845605616a3c0899304ca929f7f33af543f9ebfa6493",
       "build_context": "platform=windows,target=template_debug,arch=x86_64,profile=host-msvc,compiler=MSVC 14.36.32532 (Visual Studio 2022 Community),godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/strata.windows.template_release.x86_64.dll": {
-      "sha256": "2c640759347b645a79723d9d20dbd11c32b66d85b1aafaded87b226b6d71496e",
+      "sha256": "eb01114d2ea9d4ebe44a0eaa9cf2c2091d8b9207050e2e084e2b90f376d0bd05",
       "build_context": "platform=windows,target=template_release,arch=x86_64,profile=host-msvc,compiler=MSVC 14.36.32532 (Visual Studio 2022 Community),godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     }
   }
