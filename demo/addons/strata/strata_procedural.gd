@@ -53,8 +53,9 @@ static func _capture_layers(terrain: StrataTerrain3D, channel: StringName, throu
 		descriptors.append(StrataMacro.neutral_descriptor(channel, terrain.base_bounds))
 	for layer in terrain.get_layers():
 		if layer.enabled:
-			var field: StrataFieldData = layer.procedural_fields.get(String(channel))
+			# A stored layer may restore its fields lazily while resolving the channel data.
 			var storage := layer.get_channel_data(channel)
+			var field: StrataFieldData = layer.procedural_fields.get(String(channel))
 			var origin := field.sample_origin if field != null else Vector3(storage.grid_origin.x, 0.0, storage.grid_origin.y)
 			var sx := field.sample_step_x if field != null else Vector3(storage.sample_spacing, 0.0, 0.0)
 			var sy := field.sample_step_y if field != null else Vector3(0.0, 0.0, storage.sample_spacing)
@@ -197,8 +198,9 @@ static func create_snapshot(layer: StrataLayer, mode: String = "cumulative", opt
 			return _error("Blank/reserved ownership channel names cannot be exported")
 		seen_channels[name] = true
 		var resampled: Dictionary = grids.get(name, {})
-		var imported: StrataFieldData = layer.procedural_fields.get(name)
+		# Resolve lazy storage before capturing the field's physical lattice and metadata.
 		var storage := layer.get_channel_data(StringName(name))
+		var imported: StrataFieldData = layer.procedural_fields.get(name)
 		var origin := imported.sample_origin if imported != null else Vector3(storage.grid_origin.x, 0.0, storage.grid_origin.y)
 		var step_x := imported.sample_step_x if imported != null else Vector3(storage.sample_spacing, 0.0, 0.0)
 		var step_y := imported.sample_step_y if imported != null else Vector3(0.0, 0.0, storage.sample_spacing)

@@ -11,6 +11,13 @@ class DeferredLayer extends StrataLayer:
 		if restore_error != OK: return restore_error
 		procedural_fields = deferred_fields
 		return OK
+## Models a stored layer whose channel payload and physical metadata restore on first access.
+class LazyLayer extends StrataLayer:
+	var deferred_fields := {}
+	func get_channel_data(channel: StringName) -> StrataLayerData:
+		if procedural_fields.is_empty(): procedural_fields = deferred_fields.duplicate()
+		return super.get_channel_data(channel)
+
 var checks := 0
 var failures := 0
 var storage := "user://stage_persistence_%d" % OS.get_process_id()
@@ -65,6 +72,7 @@ func file_hashes(directory: String) -> Dictionary:
 func run() -> void:
 	remove_tree(storage)
 	var scene := Node3D.new(); root.add_child(scene); current_scene = scene
+	lazy_field_capture(scene)
 	var terrain := StrataTerrain3D.new(); terrain.name = "Terrain"; terrain.base_bounds = Rect2(-4, -4, 8, 8); terrain.storage_directory = storage; scene.add_child(terrain)
 	var hand := StrataLayer.new(); hand.name = "ManualFine"; terrain.add_child(hand)
 	hand.data.set_sample(&"height", Vector2i.ZERO, 0.0)
@@ -161,3 +169,38 @@ func run() -> void:
 	remove_tree(storage)
 	print("STAGE_MATERIAL_PERSISTENCE checks=%d failures=%d (failure errors above are intentional fixtures)" % [checks, failures])
 	quit(1 if failures else 0)
+
+## Asymmetric origin/spacing and a nonzero height datum make logical-index fallback observable.
+func lazy_field_capture(scene: Node3D) -> void:
+	var terrain := StrataTerrain3D.new()
+	terrain.set_preview_enabled(false)
+	terrain.base_bounds = Rect2(7, -11, 4, 6)
+	scene.add_child(terrain)
+	var layer := LazyLayer.new()
+	layer.procedural = true
+	terrain.add_child(layer)
+	var image := Image.create(3, 3, false, Image.FORMAT_RF)
+	for y in range(3):
+		for x in range(3): image.set_pixel(x, y, Color(10.0 + 2.0 * x + 7.0 * y, 0, 0, 1))
+	layer.deferred_fields = {"height": StrataFieldData.from_field({"name": "height", "image": image, "sample_origin": Vector3(7, 13, -11), "sample_step_x": Vector3(2, 0, 0), "sample_step_y": Vector3(0, 0, 3)})}
+	layer.procedural_fields = {}
+	var first := StrataProcedural.compile_heightfield(terrain, layer, 1.0, {"include_coverage": true})
+	var second := StrataProcedural.compile_heightfield(terrain, layer, 1.0, {"include_coverage": true})
+	check(first.ok and second.ok and first.image.get_data() == second.image.get_data() and first.coverage.get_data() == second.coverage.get_data(), "first lazy composition matches the already-loaded composition byte for byte")
+	check(first.ok and is_equal_approx(first.image.get_pixel(2, 3).r, 32.0), "first lazy composition samples the physical world height at (9, -8), including its 13 m datum")
+	for mode in ["raw", "cumulative"]:
+		layer.procedural_fields = {}
+		var initial := StrataProcedural.create_snapshot(layer, mode, {"channels": ["height"]})
+		var repeated := StrataProcedural.create_snapshot(layer, mode, {"channels": ["height"]})
+		check(initial.ok and repeated.ok, "lazy %s snapshots succeed" % mode)
+		if not initial.ok or not repeated.ok: continue
+		var same: bool = initial.fields.size() == repeated.fields.size()
+		for index in range(initial.fields.size()):
+			var have: Dictionary = initial.fields[index]
+			var want: Dictionary = repeated.fields[index]
+			same = same and have.sample_origin == want.sample_origin and have.sample_step_x == want.sample_step_x and have.sample_step_y == want.sample_step_y and have.attrs == want.attrs and have.image.get_size() == want.image.get_size() and have.image.get_data() == want.image.get_data()
+		check(same, "first lazy %s snapshot matches the second, including basis and ownership/coverage" % mode)
+		var field: Dictionary = initial.fields[0]
+		check(field.sample_origin == Vector3(7, 13, -11) and field.sample_step_x == Vector3(2, 0, 0) and field.sample_step_y == Vector3(0, 0, 3) and field.image.get_size() == Vector2i(3, 3) and is_equal_approx(field.image.get_pixel(1, 1).r + field.sample_origin.y, 32.0), "first lazy %s snapshot retains the physical lattice and correct world height" % mode)
+		check(StrataProcedural.token_is_current(initial.token), "first lazy %s snapshot token describes the restored fields" % mode)
+	terrain.free()
