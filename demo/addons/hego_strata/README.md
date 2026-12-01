@@ -14,5 +14,16 @@ cumulative) from the host's ordinary input rows and makes its cooks explicit and
 Published layers record their producer and inputs; Strata and this plugin's editor watch
 mark them stale when either changes, until the host is cooked again.
 
+When the same cook also replaces meshes or other nodes under `Outputs`, an
+`HEGoCookExtension.cook_commit(context)` can `return await
+HEGoStrataOutput.new().commit_cook(context)` to publish Strata before HEGo clears those
+outputs. The returned `{ok, message, ...}` reports fetch, validation and publication
+failure; a cook without Strata targets returns success without changing any layer.
+The extension must also return `true` from `skips_output_handler` for
+`handler is HEGoStrataOutput` on that cook, avoiding duplicate fetch and publication.
+`commit_cook` leaves reporting to its caller; the ordinary `handle` entry point still
+calls it and logs the result. This guards output replacement against Strata rejection;
+it does not roll back a successful Strata publication if a later extension or handler fails.
+
 Attribute contract and examples: `docs/strata/houdini.md`; the island
 demo's HDAs are documented in `docs/development/island_hda.md`.

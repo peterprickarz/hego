@@ -65,23 +65,33 @@ func should_handle(summary: Dictionary) -> bool:
 	return HEGoNodeUtil.output_has(summary, "has_volumes")
 
 
-## Fetches the volumes that name a Strata layer and publishes them as one transaction. A
-## rejected result is logged and recorded on the layers it was meant for, or the layers this
-## host published before when none could be resolved; their previous results stay in place.
+## Compatibility output-handler entry point: publishes and logs the result. To gate the
+## replacement of HEGo's Outputs subtree, call commit_cook from a cook extension instead.
 func handle(context: HEGoOutputContext) -> void:
+	_report(context.host, await commit_cook(context))
+
+
+## Fetches this cook's Strata volumes, validates its captured inputs/parameters and publishes
+## all targets in one transaction. Returns the actual {ok, message, ...} publication result;
+## no Strata targets is a successful no-op. A rejection records its reason on the targets (or
+## the host's previous targets when none resolve) and preserves their previous layer content.
+## An HEGoCookExtension may await this in cook_commit, before Outputs is replaced, and return
+## its result to reject that replacement on failure. Such callers must skip this output
+## handler for that cook via skips_output_handler, so fields are fetched and published once.
+## This method does not log the result; the caller decides how to report it.
+func commit_cook(context: HEGoOutputContext) -> Dictionary:
 	var host := context.host
 	# A cheap metadata probe first, so a cook whose volumes are not Strata's never pays for
 	# the full strict sample fetch.
 	var layers: Variant = await context.await_task(context.asset.get_heightfield_layers(PackedStringArray([TARGET_ATTR])))
 	if layers is Array and not layers.any(_names_target):
-		return
+		return {"ok": true, "message": "No Strata targets in this cook"}
 	var fetched := await HEGoNodeUtil.checked_task(host, context.asset.get_heightfield_fields(PackedStringArray(FETCHED_ATTRS)))
 	if not fetched.ok or not fetched.value is Array:
-		_report(host, _refuse(host, [], "Strict heightfield fetch failed: " + String(fetched.get("message", "unreadable result"))))
-		return
+		return _refuse(host, [], "Strict heightfield fetch failed: " + String(fetched.get("message", "unreadable result")))
 	var fields: Array = fetched.value.filter(func(field): return field is Dictionary and not String(field.get("attrs", {}).get(TARGET_ATTR, "")).is_empty())
 	if fields.is_empty():
-		return
+		return {"ok": true, "message": "No Strata targets in this cook"}
 	# What the cook started from, as HEGoNode3D.cook recorded it. A host that changed while
 	# Houdini cooked, or a Houdini node whose parameters no longer match, makes the result
 	# stale before it is published.
@@ -92,10 +102,9 @@ func handle(context: HEGoOutputContext) -> void:
 		var preset := await HEGoNodeUtil.checked_task(host, context.asset.get_preset())
 		unchanged = preset.ok and preset.value is PackedByteArray and preset.value == cook.parm_stash
 	if not unchanged:
-		_report(host, _refuse(host, fields, "The HEGo node's parameters, inputs or transform changed during this cook"))
-		return
+		return _refuse(host, fields, "The HEGo node's parameters, inputs or transform changed during this cook")
 	var guard := func() -> bool: return signature(host) == cooked
-	_report(host, publish(host, fields, cook.get(COOK_KEY, {}).get("inputs", []), cooked, guard))
+	return publish(host, fields, cook.get(COOK_KEY, {}).get("inputs", []), cooked, guard)
 
 
 # ─────────────────────────────────────────────
