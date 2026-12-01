@@ -156,6 +156,22 @@ func composition(scene: Node3D) -> void:
 	check(restored.ok and unowned.ok and not rivers.contributions.has("RiverB"), "a result owning no sample is an empty contribution")
 	check(not rivers.procedural_fields.has("height") or rivers.procedural_fields["height"].data.get_owned_tiles(&"height") == [Vector2i(0, 0)], "the merged height keeps only A's tile")
 
+	# Lifecycle: disable keeps the contribution but restores the terrain; a recook keeps it disabled;
+	# replace() puts back an earlier state (undo) or removes it (null).
+	var with_a := merged(rivers, "height", Rect2i(0, 0, 256, 256))
+	var before_disable: StrataContribution = rivers.contributions["RiverA"]
+	var disabled := StrataContributions.set_enabled(rivers, "RiverA", false)
+	check(disabled.ok and rivers.contributions.has("RiverA") and not rivers.contributions["RiverA"].enabled and is_equal_approx(height(terrain, 130.5, 130.5), 10.0), "a disabled contribution stays but restores the terrain below")
+	var recooked := contribute(a, rivers, river(Rect2i(120, 120, 30, 30), -2.0, 0.3))
+	check(recooked.ok and not rivers.contributions["RiverA"].enabled and is_equal_approx(height(terrain, 130.5, 130.5), 10.0), "a recook keeps a disabled contribution disabled")
+	check(StrataContributions.set_enabled(rivers, "RiverA", true).ok and merged(rivers, "height", Rect2i(0, 0, 256, 256)) == with_a, "enabling it again restores the merge byte for byte")
+	var revision_now: int = rivers.contributions["RiverA"].revision
+	check(contribute(a, rivers, river(Rect2i(60, 60, 10, 10), -9.0, 0.3)).ok and not is_equal_approx(height(terrain, 130.5, 130.5), 8.0), "a further cook moves A")
+	var undone := StrataContributions.replace(rivers, "RiverA", before_disable)
+	check(undone.ok and merged(rivers, "height", Rect2i(0, 0, 256, 256)) == with_a and rivers.contributions["RiverA"].revision > revision_now, "replace() restores an earlier contribution as a new revision (undo)")
+	check(not StrataContributions.replace(rivers, "RiverA", rivers.contributions["RiverC"] if rivers.contributions.has("RiverC") else StrataContribution.new()).ok, "replace() refuses a contribution of another key")
+	check(StrataContributions.replace(rivers, "Temp", null).ok, "replace() with null is a removal (a no-op for a missing key)")
+
 	# Priority and sum rules.
 	var low := contribute(a, rivers, [field("tag", Rect2i(0, 0, 4, 4), 1.0, "replace"), field("flow", Rect2i(0, 0, 4, 4), 2.0, "replace")], [], {"priority": 5}, "TagLow")
 	var high := contribute(b, rivers, [field("tag", Rect2i(2, 2, 4, 4), 2.0, "replace"), field("flow", Rect2i(2, 2, 4, 4), 3.0, "replace")], [], {"priority": 1}, "TagHigh")

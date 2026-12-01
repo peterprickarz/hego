@@ -100,7 +100,8 @@ static func valid_key(key: String) -> bool:
 static func ordered(contributions: Dictionary) -> Array[StrataContribution]:
 	var result: Array[StrataContribution] = []
 	for key in contributions:
-		if contributions[key] != null: result.append(contributions[key])
+		var contribution: StrataContribution = contributions[key]
+		if contribution != null and contribution.enabled: result.append(contribution)
 	result.sort_custom(func(a: StrataContribution, b: StrataContribution) -> bool: return a.priority < b.priority or (a.priority == b.priority and a.key < b.key))
 	return result
 
@@ -310,6 +311,8 @@ static func commit(ticket: Dictionary, results: Array) -> Dictionary:
 		if contribution != null:
 			var previous: StrataContribution = layer.contributions.get(state.key)
 			contribution.revision = (previous.revision if previous != null else 0) + 1
+			# A recook keeps a disabled contribution disabled; only set_enabled turns it back on.
+			contribution.enabled = previous.enabled if previous != null else true
 			contribution.producer_path = layer.get_path_to(host)
 			contribution.producer_signature = state.context.get("signature", {}).duplicate(true)
 			contribution.source_tokens.assign(state.inputs)
@@ -320,7 +323,7 @@ static func commit(ticket: Dictionary, results: Array) -> Dictionary:
 	var changes: Array = []
 	for identity in prepared:
 		changes.append({"layer": state.targets[identity].ref.get_ref(), "contribution": prepared[identity]})
-	var applied := _apply(state.key, changes, "Committed contribution %s" % state.key)
+	var applied := _apply(state.key, changes, "Committed contribution %s" % state.key, true)
 	_tickets.erase(ticket.id)
 	if not applied.ok:
 		for identity in state.targets:
@@ -350,10 +353,61 @@ static func remove(layer: StrataLayer, key: String) -> Dictionary:
 	return _apply(key, [{"layer": layer, "contribution": null}], "Removed contribution %s" % key)
 
 
+## Turns contribution [param key] of [param layer] on or off without deleting it: a disabled
+## contribution stays stored (and is kept disabled by recooks) but takes no part in the merge, so
+## the terrain it covered shows what lies below. Each change is a new revision, saved like a commit.
+static func set_enabled(layer: StrataLayer, key: String, enabled: bool) -> Dictionary:
+	if not is_instance_valid(layer) or not layer.is_contribution_layer(): return _error("Not a contribution layer")
+	var existing: StrataContribution = layer.contributions.get(key)
+	if existing == null: return _error("No contribution %s on %s" % [key, layer.name])
+	if existing.enabled == enabled: return {"ok": true, "message": "Contribution %s is already %s" % [key, "enabled" if enabled else "disabled"], "changed": {}}
+	var copy := _successor(existing, existing)
+	copy.enabled = enabled
+	return _apply(key, [{"layer": layer, "contribution": copy}], "%s contribution %s" % ["Enabled" if enabled else "Disabled", key])
+
+
+## Puts [param contribution] (or nothing, for null) back as contribution [param key] of
+## [param layer], for undo and redo: take [code]layer.contributions.get(key)[/code] before a
+## change and pass it here to revert. The contribution is published as a new revision (its
+## samples are shared, never edited); a cook of that contributor still in flight becomes stale.
+## Callers own the lifecycle: contributions are never removed because a producer node left the
+## tree (a scene unload or tab switch does that too); call this, [method remove] or
+## [method set_enabled] from the user action that deletes or disables a producer.
+static func replace(layer: StrataLayer, key: String, contribution: StrataContribution) -> Dictionary:
+	if not is_instance_valid(layer) or not layer.is_contribution_layer(): return _error("Not a contribution layer")
+	if not valid_key(key): return _error("Invalid contributor key")
+	if contribution == null: return remove(layer, key)
+	var checked := contribution.check()
+	if not checked.ok: return checked
+	if contribution.key != key: return _error("Contribution %s cannot be restored as %s" % [contribution.key, key])
+	for name in contribution.get_channel_names():
+		var rule := rule_of(layer, name)
+		if not rule.ok: return rule
+	var generation_key := _generation_key(layer, key)
+	_generations[generation_key] = int(_generations.get(generation_key, 0)) + 1
+	return _apply(key, [{"layer": layer, "contribution": _successor(contribution, layer.contributions.get(key))}], "Restored contribution %s" % key)
+
+
+## A new revision of [param source]'s samples and settings, numbered after [param current].
+static func _successor(source: StrataContribution, current: StrataContribution) -> StrataContribution:
+	var copy := StrataContribution.new()
+	copy.key = source.key
+	copy.priority = source.priority
+	copy.enabled = source.enabled
+	copy.producer_path = source.producer_path
+	copy.producer_signature = source.producer_signature.duplicate(true)
+	copy.datums = source.datums.duplicate()
+	copy.data = source.data
+	copy.revision = (current.revision if current != null else source.revision) + 1
+	copy.source_tokens = source.source_tokens.duplicate()
+	copy.stale = source.stale
+	return copy
+
+
 ## Recombines the changed tiles of every layer in [param changes]
 ## ([code]{layer, contribution}[/code], null to remove [param key]) and publishes them, or
 ## restores every merged tile already changed and fails.
-static func _apply(key: String, changes: Array, verb: String) -> Dictionary:
+static func _apply(key: String, changes: Array, verb: String, fresh: bool = false) -> Dictionary:
 	# Plan: per layer and channel, the tiles the old or new contribution covers.
 	var plans: Array = []
 	for change in changes:
@@ -430,7 +484,8 @@ static func _apply(key: String, changes: Array, verb: String) -> Dictionary:
 		layer.procedural_revision += 1
 		var next: StrataContribution = plan.after.get(key)
 		if next != null:
-			next.stale = false
+			# Only a cook makes a contribution current; a restored or toggled one keeps its state.
+			if fresh: next.stale = false
 			next.status = "%s revision %d" % [verb, next.revision]
 		_refresh_status(layer, "%s; %d contributions, %d channels" % [verb, plan.after.size(), fields.size()])
 		changed[layer.layer_id] = plan.changed
@@ -438,7 +493,8 @@ static func _apply(key: String, changes: Array, verb: String) -> Dictionary:
 	for plan in plans:
 		var layer: StrataLayer = plan.layer
 		layer._data_changed()
-		_notify_preview(layer, plan.changed, plan.bounds, previews)
+		plan["areas"] = changed_areas(layer, plan.changed, plan.bounds)
+		_notify_preview(layer, plan.areas, plan.changed, previews)
 	var unsaved: PackedStringArray = []
 	for plan in plans:
 		var layer: StrataLayer = plan.layer
@@ -448,11 +504,24 @@ static func _apply(key: String, changes: Array, verb: String) -> Dictionary:
 			if not saved.ok:
 				layer.procedural_status += "; NOT SAVED: " + String(saved.message)
 				unsaved.append(String(layer.name))
+	# The runtime bake hears about exactly these areas (and, with
+	# StrataTerrain3D.runtime_local_updates, publishes them now).
+	var runtime := {}
+	for plan in plans:
+		var layer: StrataLayer = plan.layer
+		var terrain := layer.get_parent() as StrataTerrain3D
+		if terrain == null or (plan.changed as Dictionary).is_empty(): continue
+		terrain.note_runtime_change(layer, plan.areas, PackedStringArray((plan.changed as Dictionary).keys()))
+		if terrain.runtime_local_updates and terrain.runtime_data != null: runtime[layer.layer_id] = terrain.last_runtime_update
 	var message := "%s on %d layers" % [verb, plans.size()]
 	if not unsaved.is_empty(): message += "; not saved to storage: " + ", ".join(unsaved)
-	return {"ok": true, "message": message, "changed": changed}
+	return {"ok": true, "message": message, "changed": changed, "runtime": runtime}
 
 
+## Merges [param tiles] of [param channel] from the enabled contributions in merge order.
+## StrataLayerData.merge_tiles knows only index lattices and merges whatever it is given: every
+## contribution here was checked against the layer's lattice by [method build], which is the
+## contract that makes the indices comparable.
 static func _merge(field: StrataFieldData, channel: String, contributions: Dictionary, tiles: Array, rule: int) -> Dictionary:
 	var sources: Array = []
 	var offsets := PackedFloat64Array()
@@ -484,14 +553,11 @@ static func _new_field(layer: StrataLayer, channel: String) -> StrataFieldData:
 	return field
 
 
-## Tells the terrain's editor preview which tiles changed in which channels: one area per
-## changed tile, clipped to [param bounds] (the index rectangle the old and new contribution
-## own, so a small contribution never reports its whole tile).
-static func _notify_preview(layer: StrataLayer, changed: Dictionary, bounds: Rect2i, previews: Dictionary) -> void:
-	var terrain := layer.get_parent() as StrataTerrain3D
-	if terrain == null or not previews.has(terrain) or changed.is_empty(): return
-	var bridge: Node = terrain.editor_preview_bridge
-	if not is_instance_valid(bridge): return
+## Terrain-local areas a change touched: one per changed tile of [param changed]
+## ({channel: Array[Vector2i]}), grown by one lattice step and clipped to [param bounds] (the
+## index rectangle the old and new contribution own, so a small contribution never reports its
+## whole tile).
+static func changed_areas(layer: StrataLayer, changed: Dictionary, bounds: Rect2i) -> Array[Rect2]:
 	var spacing := layer.contribution_spacing
 	var owned := Rect2(layer.contribution_origin + Vector2(bounds.position) * spacing, Vector2(bounds.size - Vector2i.ONE) * spacing).grow(spacing)
 	var areas: Array[Rect2] = []
@@ -503,6 +569,15 @@ static func _notify_preview(layer: StrataLayer, changed: Dictionary, bounds: Rec
 			var area := tile_area(layer, tile)
 			if bounds.has_area(): area = area.intersection(owned)
 			if area.has_area(): areas.append(area)
+	return areas
+
+
+## Tells the terrain's editor preview which areas changed in which channels.
+static func _notify_preview(layer: StrataLayer, areas: Array[Rect2], changed: Dictionary, previews: Dictionary) -> void:
+	var terrain := layer.get_parent() as StrataTerrain3D
+	if terrain == null or not previews.has(terrain) or changed.is_empty(): return
+	var bridge: Node = terrain.editor_preview_bridge
+	if not is_instance_valid(bridge): return
 	bridge.refresh_areas(areas, PackedStringArray(changed.keys()), bool(previews[terrain]))
 
 

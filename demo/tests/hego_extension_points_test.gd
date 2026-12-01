@@ -197,7 +197,12 @@ func run() -> void:
 	river_a.input_stash = [{"inputs": ["../Terrain/Source"], "settings": settings}]
 	HEGoStrataOutput.poll(scene)
 	check(shared.contributions[key_a].stale and shared.procedural_stale and HEGoStrataOutput.contributions_of(river_a).size() == 1, "the editor poll marks a contribution stale when its producer changed")
-	copy.free(); river_a.free(); river_b.free()
+	var retired := HEGoStrataOutput.retire(river_a)
+	check(retired.size() == 1 and retired[0].ok and not shared.contributions.has(key_a) and shared.contributions.size() == 1 and not merged.has_sample(&"height", Vector2i(0, 0)), "retiring a host removes exactly its contributions")
+	var copy_key := String(copy.get_meta(HEGoStrataOutput.CONTRIBUTOR_META))
+	copy.free()
+	check(shared.contributions.has(copy_key), "a producer leaving the tree does not remove its contribution")
+	river_a.free(); river_b.free()
 
 	scene.free()
 	print("HEGO_EXTENSION_POINTS_TEST: %s (%d checks, %d failures)" % ["PASS" if failures == 0 else "FAIL", checks, failures])

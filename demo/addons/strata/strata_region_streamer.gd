@@ -60,6 +60,7 @@ var _last_point := Vector2(INF, INF)
 var _busy := false
 var _loads := 0
 var _evictions := 0
+var _rebinds := 0
 
 ## Configures the renderer for streaming (coarse maps only, empty tiers) and performs the first
 ## update at the camera. [param source] is the node whose local space is the terrain's.
@@ -102,7 +103,31 @@ func stats() -> Dictionary:
 		for xy: Vector2i in data.cached_region_keys():
 			if data.cached_first_level(xy) > 0: lod_loaded += 1
 			else: full_loaded += 1
-	return {"near": near, "far": _bound.size() - near, "pending": data.pending_count() if data != null else 0, "cached": lod_loaded + full_loaded, "lod_loaded": lod_loaded, "full_loaded": full_loaded, "near_slots": near_slots, "far_slots": far_slots if _far_available() else 0, "loads": _loads, "evictions": _evictions}
+	return {"near": near, "far": _bound.size() - near, "pending": data.pending_count() if data != null else 0, "cached": lod_loaded + full_loaded, "lod_loaded": lod_loaded, "full_loaded": full_loaded, "near_slots": near_slots, "far_slots": far_slots if _far_available() else 0, "loads": _loads, "evictions": _evictions, "rebinds": _rebinds}
+
+## A local update replaced [param regions] of [member data] in place
+## (StrataTerrain3D.runtime_regions_updated): a bound region whose new data is cached at its tier's
+## level is rebound into the same renderer slot; one that is not (its old load was made stale) is
+## released and loaded again by the next update. With [param coarse_changed] the renderer's coarse
+## maps are replaced. Regions not listed keep their bindings and cached data.
+func refresh_regions(regions: Array, coarse_changed: bool) -> void:
+	if not _started or data == null: return
+	data.poll_regions()
+	for xy: Vector2i in regions:
+		if not _bound.has(xy): continue
+		var level: int = _bound[xy]
+		if data.has_cached_region(xy, level) and renderer.set_region_level(xy, data.get_region(xy, level), level):
+			_rebinds += 1
+			continue
+		renderer.release_region(xy)
+		_bound.erase(xy)
+		_busy = true
+	if coarse_changed and renderer.has_method("set_coarse_maps") and data.has_coarse_maps():
+		var images := {}
+		for name in data.coarse_maps:
+			var image := data.coarse_image(name)
+			if image != null: images[name] = image
+		if not renderer.set_coarse_maps(data.coarse_level, images): push_warning("StrataRegionStreamer: the renderer rejected the updated coarse maps.")
 
 ## Level a region is bound at (0 near, far_level far), -1 when it is in the coarse tier only.
 func bound_level(xy: Vector2i) -> int:
@@ -121,6 +146,7 @@ func _auto_start() -> void:
 		if data == null: data = _terrain.get("runtime_data")
 		_materials.assign(_terrain.get("editor_materials"))
 		if not _terrain.is_connected(&"runtime_data_changed", _on_terrain_bake): _terrain.connect(&"runtime_data_changed", _on_terrain_bake)
+		if _terrain.has_signal(&"runtime_regions_updated") and not _terrain.is_connected(&"runtime_regions_updated", _on_terrain_regions): _terrain.connect(&"runtime_regions_updated", _on_terrain_regions)
 	if renderer == null:
 		for child in source.get_children():
 			if child is StrataRenderer: renderer = child; break
@@ -147,6 +173,9 @@ func _on_terrain_bake() -> void:
 	data = _terrain.get("runtime_data")
 	var source: Node3D = _source if is_instance_valid(_source) else _terrain
 	if data != null and not start(source, _materials): push_warning("StrataRegionStreamer: the renderer rejected the new bake.")
+
+func _on_terrain_regions(regions: Array, _areas: Array, coarse_changed: bool) -> void:
+	if is_instance_valid(_terrain) and _terrain.get("runtime_data") == data: refresh_regions(regions, coarse_changed)
 
 func _process(_delta: float) -> void:
 	if not _started: return

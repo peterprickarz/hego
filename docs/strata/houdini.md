@@ -177,9 +177,12 @@ covers; the other rivers are not recooked or republished.
 Every node contributes under a persistent identity kept in its metadata
 (`hegostrata_contributor_id`, saved with the scene), so renaming or moving the node still
 replaces its own contribution. A duplicated node gets a new identity the first time it
-cooks. An explicit-empty result removes the node's contribution; deleting a node does
-**not** remove its contribution on its own; call
-`StrataContributions.remove(layer, key)` (the key is the node's metadata value) to retire it.
+cooks. An explicit-empty result removes the node's contribution. Deleting a node does
+**not** remove its contribution on its own (a scene unload removes nodes too); the action that
+deletes a producer calls `HEGoStrataOutput.retire(host)`, or
+`StrataContributions.remove(layer, key)` with the node's metadata value as key. For a quick
+runtime turnaround turn on the terrain's `runtime_local_updates`: each cook then updates only
+the bake regions it reaches (see [Local runtime updates](reference.md#local-runtime-updates)).
 A cook targets either contribution layers or ordinary procedural layers, never both.
 
 ## Set it up in Godot

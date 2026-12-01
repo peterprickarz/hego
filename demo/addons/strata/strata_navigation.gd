@@ -120,6 +120,76 @@ func _bind_terrain() -> void:
 	_terrain = parent
 	if data == null: data = parent.get("runtime_data")
 	if not parent.is_connected(&"runtime_data_changed", _on_terrain_bake): parent.connect(&"runtime_data_changed", _on_terrain_bake)
+	if parent.has_signal(&"runtime_regions_updated") and not parent.is_connected(&"runtime_regions_updated", _on_terrain_regions): parent.connect(&"runtime_regions_updated", _on_terrain_regions)
+
+func _on_terrain_regions(regions: Array, _areas: Array, _coarse_changed: bool) -> void:
+	if not is_instance_valid(_terrain) or _terrain.get("runtime_data") != data: return
+	var refreshed := refresh_runtime_regions(regions)
+	if not refreshed.get("ok", false): push_warning("StrataNavigation: updated regions could not be rebaked: " + String(refreshed.get("message", "")))
+
+## A local update replaced [param regions] of [member data] in place: only the resident tiles
+## whose cells (with a one-cell margin) lie in those regions are rebaked; others stay. Tracked
+## navigation releases those tiles and lets the next tracking step bake them again (results of
+## their bakes in flight are discarded). Otherwise they are rebaked like bake_region and
+## replaced when every result arrived, keeping the rest; a bulk bake already in flight finishes
+## first and the regions are refreshed again afterwards. {ok, rebaking}.
+func refresh_runtime_regions(regions: Array) -> Dictionary:
+	if data == null or not data.is_resident(): return {"ok": true, "rebaking": 0}
+	var started := Time.get_ticks_usec()
+	var touched := func(key: Vector2i) -> bool:
+		var cells := get_tile_cells(key).grow(1)
+		for xy: Vector2i in regions:
+			if cells.intersects(Rect2i(xy * data.cells, Vector2i.ONE * (data.cells + 1))): return true
+		return false
+	for key in _track_pending.keys():
+		if touched.call(key): _track_pending.erase(key)
+	for key in _track_empty.keys():
+		if touched.call(key): _track_empty.erase(key)
+	var affected: Array[Vector2i] = []
+	for key in _tiles:
+		if touched.call(key): affected.append(key)
+	_stats.region_refreshes = int(_stats.get("region_refreshes", 0)) + 1
+	_stats.last_refresh_tiles = affected.size()
+	if _has_track_sources():
+		for key in affected: _release_tile(key)
+		_tracked = {}
+		return {"ok": true, "rebaking": affected.size()}
+	if not _pending.is_empty():
+		_deferred_regions.append_array(regions)
+		return {"ok": true, "rebaking": 0, "deferred": true}
+	if affected.is_empty(): return {"ok": true, "rebaking": 0}
+	var params := _bake_params()
+	if not params.ok: return params
+	var jobs: Array = []
+	var faces := 0
+	for key in affected:
+		var job := _make_job(key, params)
+		if job.is_empty():
+			continue
+		faces += int(job.faces)
+		jobs.append(job)
+	var keep := {}
+	for key in _tiles: keep[key] = true
+	_generation += 1
+	var generation := _generation
+	# Tiles whose cells no longer produce faces are dropped by _finish (their key is not baked).
+	for key in affected:
+		if not jobs.any(func(job: Dictionary) -> bool: return job.key == key): keep.erase(key)
+	_pending = {"generation": generation, "keys": keep, "baked": {}, "remaining": jobs.size(), "started": Time.get_ticks_usec(), "faces": faces, "agent": params.agent, "config": params.config, "replace_all": false}
+	_stats.bakes += 1
+	if jobs.is_empty():
+		_finish(generation)
+		return {"ok": true, "rebaking": 0}
+	for job in jobs:
+		if use_async:
+			NavigationServer3D.bake_from_source_geometry_data_async(job.mesh, job.source, _completion(weakref(self), generation, job.key, job.mesh))
+		else:
+			NavigationServer3D.bake_from_source_geometry_data(job.mesh, job.source)
+			_pending.baked[job.key] = job.mesh
+			_pending.remaining -= 1
+	if not use_async: _finish(generation)
+	_stats.last_refresh_ms = (Time.get_ticks_usec() - started) / 1000.0
+	return {"ok": true, "rebaking": jobs.size()}
 
 func _on_terrain_bake() -> void:
 	if not is_instance_valid(_terrain) or _terrain.get("runtime_data") == null: return
@@ -194,6 +264,8 @@ var _tiles: Dictionary = {}
 var _tiles_config: Dictionary = {}
 var _generation := 0
 var _pending: Dictionary = {}
+## Regions a local update replaced while a bulk bake was in flight; refreshed when it finishes.
+var _deferred_regions: Array = []
 var _stats := {"bakes": 0, "tiles_baked": 0, "last_bake_ms": 0.0, "last_source_faces": 0, "discarded_results": 0, "evictions": 0, "releases": 0, "replans": 0, "last_track_ms": 0.0}
 ## Tracking state: per tracked node (instance id) the Vector4i(tile, planning tile) of the
 ## last re-plan, in-flight tile bakes
@@ -606,6 +678,10 @@ func _finish(generation: int) -> Dictionary:
 		if result.merge_conflicts.total > 0:
 			push_warning("Terrain navigation: %d region edges collide in Godot's map edge merge at merge_rasterizer_cell_scale %s (%s); expect 'already-merged edge' errors. Set navigation/3d/merge_rasterizer_cell_scale = 0.01 or call NavigationServer3D.map_set_merge_rasterizer_cell_scale() on this map." % [result.merge_conflicts.total, result.merge_rasterizer_cell_scale, result.merge_conflicts])
 	bake_finished.emit(result)
+	if not _deferred_regions.is_empty():
+		var deferred := _deferred_regions
+		_deferred_regions = []
+		refresh_runtime_regions.call_deferred(deferred)
 	return result
 
 ## Mirrors Godot's map edge merge (4.4 through 4.7): polygon vertices are floored to
