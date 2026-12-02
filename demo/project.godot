@@ -29,7 +29,7 @@ project/assembly_name="Demo"
 
 [editor_plugins]
 
-enabled=PackedStringArray("res://addons/hego/plugin.cfg", "res://addons/strata/plugin.cfg", "res://addons/hego_strata/plugin.cfg", "res://addons/terrain_3d/plugin.cfg", "res://addons/hego_terrain3d/plugin.cfg", "res://addons/godot_mcp/plugin.cfg")
+enabled=PackedStringArray("res://addons/hego/plugin.cfg", "res://addons/strata/plugin.cfg", "res://addons/hego_strata/plugin.cfg", "res://addons/terrain_3d/plugin.cfg", "res://addons/hego_terrain3d/plugin.cfg", "res://addons/godot_mcp/plugin.cfg", "res://addons/hego_mcp/plugin.cfg")
 
 [godot_mcp]
 
@@ -41,6 +41,11 @@ port_override=6560
 [hego]
 
 houdini_installation_path=""
+
+[hego_mcp]
+
+port=6570
+auto_start=true
 
 [input]
 

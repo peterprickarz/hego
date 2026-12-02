@@ -24,6 +24,7 @@ DEPENDS = {
     "hego_terrain3d": {"hego"},
     "copia": set(),
     "hego_copia": {"hego", "copia"},
+    "hego_mcp": {"hego"},
 }
 NATIVE_SOURCES = {"hego": ROOT / "src", "strata": ROOT / "terrain" / "src", "copia": ROOT / "copia" / "src"}
 SCANNED = {".gd", ".tscn", ".tres", ".gdshader", ".gdshaderinc", ".cfg", ".gdextension"}
@@ -62,6 +63,7 @@ class AddonBoundaries(unittest.TestCase):
         self.assertIn("HEGoTerrain3DOutput", classes_of("hego_terrain3d"))
         self.assertIn("CopiaStore3D", classes_of("copia"))
         self.assertIn("HEGoCopiaOutput", classes_of("hego_copia"))
+        self.assertIn("HEGoMCPCommands", classes_of("hego_mcp"))
 
     def test_terrain3d_lives_only_in_its_bridge(self):
         # Terrain3D's own classes are not in the scan above, so check the code that would
