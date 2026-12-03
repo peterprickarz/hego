@@ -350,8 +350,10 @@ Dictionary StrataLayerData::downsample_materials(const PackedByteArray &p_ids, c
     std::memset(out_ids.ptrw(), 0, out_ids.size()); std::memset(out_weights.ptrw(), 0, out_weights.size());
     const uint8_t *ids = p_ids.ptr(), *weights = p_weights.ptr();
     uint8_t *oi = out_ids.ptrw(), *ow = out_weights.ptrw();
+    // A 2 x 2 footprint of four-slot texels can hold up to sixteen distinct ids.
+    constexpr int footprint_slots = 2 * 2 * 4;
     for (int v = 0; v < ty; ++v) for (int u = 0; u < tx; ++u) {
-        int sum_id[8], sum[8], used = 0;
+        int sum_id[footprint_slots], sum[footprint_slots], used = 0;
         for (int dy = 0; dy < 2; ++dy) {
             const int y = std::clamp(2 * v - apron, 0, sy - 1) + dy;
             if (y >= sy) continue;

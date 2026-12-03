@@ -1,22 +1,22 @@
 {
   "format_version": 1,
-  "source_fingerprint": "e6c892dd07b0b4f74db1c9298cf10606cf7a5acb47bb0f99a4615ad5338035b2",
+  "source_fingerprint": "d0c9e82dd2c132f26e2029ed6e732576aaf1a90820a899c87247f74ffb3a6c21",
   "artifacts": {
     "bin/libstrata.linux.template_debug.x86_64.so": {
-      "sha256": "45ba12fbd31a163f03bba6fd9f38a513574f12289d6e2559ffa9de8455c8a540",
+      "sha256": "24febfff366e8e59db0540f3fce5d394a297e92e6199427425914d5da817ee39",
       "build_context": "platform=linux,target=template_debug,arch=x86_64,profile=linux-compat,compiler=g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2);image=8761c0420e030f5b16c8af0de580f108d367260f3e5e143ba56389fe9bd84363,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/libstrata.linux.template_release.x86_64.so": {
-      "sha256": "74f3b38f95fc3c2ccaccac3597040f05bb441694555d2283cf7f3a600e90c588",
+      "sha256": "4824c9c42b9a84d874ccadf1c0e8692d1d2b45aa869298a926071c8d603d72a2",
       "build_context": "platform=linux,target=template_release,arch=x86_64,profile=linux-compat,compiler=g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2);image=8761c0420e030f5b16c8af0de580f108d367260f3e5e143ba56389fe9bd84363,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/strata.windows.template_debug.x86_64.dll": {
-      "sha256": "d04a7ce2a1c4194797fd845605616a3c0899304ca929f7f33af543f9ebfa6493",
-      "build_context": "platform=windows,target=template_debug,arch=x86_64,profile=host-msvc,compiler=MSVC 14.36.32532 (Visual Studio 2022 Community),godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
+      "sha256": "e54e6ca2f7712ca00d6ddac49bfdba1cd81d689f0d30d8b628e4bfe05d8bfd54",
+      "build_context": "platform=windows,target=template_debug,arch=x86_64,profile=host-msvc,compiler=MSVC (Visual Studio 2022 Community; SCons-detected; Rich header builds 33145/32543 match the previous receipted DLLs),godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/strata.windows.template_release.x86_64.dll": {
-      "sha256": "eb01114d2ea9d4ebe44a0eaa9cf2c2091d8b9207050e2e084e2b90f376d0bd05",
-      "build_context": "platform=windows,target=template_release,arch=x86_64,profile=host-msvc,compiler=MSVC 14.36.32532 (Visual Studio 2022 Community),godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
+      "sha256": "a4b87c8c5be28cd2112a6b3711c83e29498542405af972b37f602efcc2800375",
+      "build_context": "platform=windows,target=template_release,arch=x86_64,profile=host-msvc,compiler=MSVC (Visual Studio 2022 Community; SCons-detected; Rich header builds 33145/32543 match the previous receipted DLLs),godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     }
   }
 }

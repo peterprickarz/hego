@@ -139,6 +139,37 @@ func check_region_helpers() -> void:
 	check(StrataLayerData.downsample_samples(values, 1, Vector2i(4, 4), Vector2i(2, 2), 0, 0).is_empty(), "a source of the wrong size is rejected")
 	var mixed: Dictionary = StrataLayerData.downsample_materials(PackedByteArray([3, 5, 0, 0, 3, 7, 0, 0]), PackedByteArray([100, 50, 0, 0, 100, 150, 0, 0]), Vector2i(2, 1), Vector2i(1, 1), 0)
 	check(mixed.get("ok", false) and mixed.ids.slice(0, 3) == PackedByteArray([3, 7, 5]) and mixed.weights.slice(0, 3) == PackedByteArray([127, 96, 32]), "material downsampling ranks ids by summed weight, ties to the lower id, and totals 255: %s %s" % [mixed.get("ids"), mixed.get("weights")])
+	# A full 2 x 2 footprint carries sixteen distinct ids; the heaviest arrives in the last slot.
+	var full_ids := PackedByteArray([13, 10, 14, 15, 16, 17, 12, 18, 19, 11, 20, 21, 22, 23, 24, 25])
+	var full_weights := PackedByteArray([5, 60, 4, 3, 2, 1, 60, 6, 7, 55, 8, 9, 10, 11, 12, 90])
+	var full: Dictionary = StrataLayerData.downsample_materials(full_ids, full_weights, Vector2i(2, 2), Vector2i(1, 1), 0)
+	var expected := reference_material_texel(full_ids, full_weights)
+	var full_sum := 0
+	if full.get("ok", false):
+		for weight in full.weights: full_sum += weight
+	check(full.get("ok", false) and full.ids == PackedByteArray([25, 10, 12, 11]) and full.weights == PackedByteArray([86, 58, 58, 53]) and full_sum == 255 and full.ids == expected[0] and full.weights == expected[1], "material downsampling keeps the top four of sixteen distinct footprint ids, matches the reference and totals 255: %s %s ref %s" % [full.get("ids"), full.get("weights"), expected])
+
+## Reference for one coarse material texel: sum weights per id, rank by weight then lower id, keep
+## four, round to 255 and give the remainder to the first slot.
+func reference_material_texel(ids: PackedByteArray, weights: PackedByteArray) -> Array:
+	var sums := {}
+	for index in ids.size():
+		if weights[index] > 0: sums[ids[index]] = sums.get(ids[index], 0) + weights[index]
+	var order: Array = sums.keys()
+	order.sort_custom(func(a: int, b: int) -> bool: return sums[a] > sums[b] or (sums[a] == sums[b] and a < b))
+	order = order.slice(0, 4)
+	var total := 0
+	for id in order: total += sums[id]
+	var out_ids := PackedByteArray([0, 0, 0, 0])
+	var out_weights := PackedByteArray([0, 0, 0, 0])
+	var assigned := 0
+	for slot in order.size():
+		var weight := roundi(float(sums[order[slot]]) * 255.0 / float(total))
+		out_ids[slot] = order[slot]
+		out_weights[slot] = weight
+		assigned += weight
+	out_weights[0] = clampi(out_weights[0] + 255 - assigned, 0, 255)
+	return [out_ids, out_weights]
 
 ## compose_dense, pack and compile_cell_mask read-only paths are thread safe: many tasks reading the
 ## same layer data compose exactly what a single thread composes.
