@@ -6,7 +6,7 @@ extends SceneTree
 ## Checks two distant changes, move and delete, untouched region objects and files, equality with a
 ## fresh full bake at every region (seams included), coarse maps and extrema, targeted collision
 ## and navigation refresh, streamer rebinding with a recording renderer, reload of the persisted
-## manifest, failure keeping the previous publication, spec changes refused, and the claim rule
+## manifest, uncached file UID preservation, failure keeping the previous publication, spec changes refused, and the claim rule
 ## that keeps unrelated edits stale. Prints work counts and timings; asserts no timing.
 
 const STORAGE := "user://strata_local_update_test"
@@ -121,6 +121,7 @@ func region_file_bytes(data: StrataRuntimeData, xy: Vector2i) -> PackedByteArray
 	return FileAccess.get_file_as_bytes(data.full_region_path(xy))
 
 func _run() -> void:
+	uncached_resource_uid()
 	var scene := Node3D.new(); root.add_child(scene); current_scene = scene
 	_wipe(STORAGE)
 	await directory_bake(scene)
@@ -428,3 +429,21 @@ func unchanged_contributions(scene: Node3D) -> void:
 	check(StrataBake.bake(terrain, BAKE).ok and not terrain.is_runtime_bake_stale(), "a full bake clears explicit staleness")
 	host.free()
 	terrain.free()
+
+
+## Saving from a CLI cannot rely on the editor UID cache (binary/compressed files).
+func uncached_resource_uid() -> void:
+	var path := "user://strata_uncached_uid.res"
+	var uid := ResourceUID.create_id()
+	var value := Resource.new()
+	value.set_meta("value", 1)
+	for flags in [0, ResourceSaver.FLAG_COMPRESS]:
+		check(ResourceSaver.save(value, path, flags) == OK and ResourceSaver.set_uid(ProjectSettings.globalize_path(path), uid) == OK, "uncached UID fixture saves")
+		if ResourceUID.has_id(uid): ResourceUID.remove_id(uid)
+		check(StrataStorage.resource_file_uid(path) == uid, "UID is read from the file without an editor cache")
+		value.set_meta("value", 2)
+		check(StrataStorage._save_resources([{ "resource": value, "path": path }]).ok, "resource replacement succeeds without an editor cache")
+		check(StrataStorage.resource_file_uid(path) == uid, "atomic replacement preserves the on-disk UID")
+		var reloaded := ResourceLoader.load(path, "", ResourceLoader.CACHE_MODE_IGNORE)
+		check(reloaded.get_meta("value") == 2, "UID preservation retains the replacement payload")
+	DirAccess.remove_absolute(ProjectSettings.globalize_path(path))

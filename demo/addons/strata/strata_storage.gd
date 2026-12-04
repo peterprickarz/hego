@@ -536,6 +536,52 @@ static func _write_text(path: String, text: String) -> Dictionary:
 
 # ─────────────────────────────────────────────
 
+## The UID stored in the resource file at [param path] (text, binary or compressed
+## binary), or [constant ResourceUID.INVALID_ID].
+##
+## Reads the file itself: outside the editor [method ResourceLoader.get_resource_uid]
+## answers from the editor's UID cache, which can be missing or out of date.
+static func resource_file_uid(path: String) -> int:
+	var file := FileAccess.open(path, FileAccess.READ)
+	if file == null:
+		return ResourceUID.INVALID_ID
+	var magic := file.get_buffer(4).get_string_from_ascii()
+	if magic == "RSRC":
+		return _binary_header_uid(file.get_buffer(1024))
+	if magic == "RSCC":
+		# Compressed: mode, block size, total size, the size of each block, the blocks.
+		# The header sits in the first block.
+		var mode := file.get_32()
+		var block_size := file.get_32()
+		var total := file.get_32()
+		if block_size == 0:
+			return ResourceUID.INVALID_ID
+		@warning_ignore("integer_division")
+		var block_count := total / block_size + 1
+		var first_block_bytes := file.get_32()
+		file.seek(16 + 4 * block_count)
+		return _binary_header_uid(file.get_buffer(first_block_bytes).decompress(mini(block_size, total), mode))
+	file.seek(0)
+	var header := file.get_line()
+	if header.begins_with("[gd_scene") or header.begins_with("[gd_resource"):
+		var at := header.find("uid=\"")
+		if at >= 0:
+			return ResourceUID.text_to_id(header.substr(at + 5, header.find("\"", at + 5) - at - 5))
+	return ResourceUID.INVALID_ID
+
+
+## [param header] starts after the file's magic: the byte-order and real-size flags,
+## three version numbers, the type name, the import metadata offset, the format flags
+## and then the UID.
+static func _binary_header_uid(header: PackedByteArray) -> int:
+	if header.size() < 24 or header.decode_u32(0) != 0:
+		return ResourceUID.INVALID_ID  # Too short, or big-endian.
+	var flags_at := 24 + header.decode_u32(20) + 8
+	if header.size() < flags_at + 12 or header.decode_u32(flags_at) & 2 == 0:
+		return ResourceUID.INVALID_ID  # The file was saved without UID support.
+	return header.decode_s64(flags_at + 4)
+
+
 ## Writes every resource to a temporary file, then renames them into place one by one and gives
 ## each resource its final path. Each file is replaced atomically, but the set is not: a write
 ## failure removes the temporaries and leaves every target untouched, while a rename failure
@@ -552,9 +598,11 @@ static func _save_resources(entries: Array) -> Dictionary:
 			_remove_all(temporaries)
 			return _error("Could not write %s (%s); previous file kept" % [path, error_string(error)])
 		# Keep the replaced file's UID, so scenes referencing it by UID still resolve.
-		var uid := ResourceLoader.get_resource_uid(path)
+		var uid := resource_file_uid(path)
 		if uid != ResourceUID.INVALID_ID:
-			ResourceSaver.set_uid(temporary, uid)
+			if ResourceSaver.set_uid(ProjectSettings.globalize_path(temporary), uid) != OK or resource_file_uid(temporary) != uid:
+				_remove_all(temporaries + PackedStringArray([temporary, temporary + ".uidren"]))
+				return _error("Could not preserve resource UID at %s; previous file kept" % path)
 		temporaries.append(temporary)
 	var saved: Array = []
 	for index in range(entries.size()):
