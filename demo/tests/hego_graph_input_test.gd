@@ -214,6 +214,23 @@ func _initialize() -> void:
 	editor.selected_points = PackedInt32Array([0])
 	check(not editor._try_connect_key(key), "C requires exactly two selected points")
 
+	# --- viewport click-selection collision builders on gizmo plugin ------
+	var gizmo_plugin_script: GDScript = load("res://addons/hego/graph_input/editor/graph_gizmo_plugin.gd")
+	var pick_graph := make_graph()
+	pick_graph.add_point(Vector3(0, 0, 0))
+	pick_graph.add_point(Vector3(4, 0, 0))
+	pick_graph.add_connection(0, 1)
+	var col_segs: PackedVector3Array = gizmo_plugin_script._build_collision_segments(pick_graph)
+	check(col_segs.size() == 2 and col_segs[0].is_equal_approx(Vector3.ZERO) and col_segs[1].is_equal_approx(Vector3(4, 0, 0)),
+			"plain graph produces collision segments for viewport click selection")
+	var pmesh: ArrayMesh = HEGoGraphPathMesh.build(pick_graph, null)
+	var tri_mesh: TriangleMesh = gizmo_plugin_script._build_collision_triangles(pmesh)
+	check(tri_mesh != null and not tri_mesh.get_faces().is_empty(),
+			"path-mode graph builds TriangleMesh collision for viewport click selection")
+	var ray_hit: Dictionary = tri_mesh.intersect_ray(Vector3(2, 5, 0), Vector3(0, -1, 0))
+	check(not ray_hit.is_empty(),
+			"ray aimed at path ribbon hits its TriangleMesh collision")
+
 	if failures == 0:
 		print("All graph input tests passed.")
 		quit(0)

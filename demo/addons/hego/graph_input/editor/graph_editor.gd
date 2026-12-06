@@ -291,10 +291,16 @@ func _on_press(camera: Camera3D, event: InputEventMouseButton) -> int:
 	if hover_connection >= 0:
 		_own_click = true
 		return EditorPlugin.AFTER_GUI_INPUT_STOP
-	# Nothing selected means no widget to drag: the click (or box) is ours.
+	# Nothing selected means no widget to drag: in Select mode an empty drag
+	# starts a marquee box, so we own it. In Draw mode, a plain unmodified
+	# empty click passes through so the 3D viewport can select another node
+	# (such as another graph's gizmo) without switching in the scene tree.
 	if empty and not _has_point_selection() and not _group_pushed:
-		_own_click = true
-		return EditorPlugin.AFTER_GUI_INPUT_STOP
+		if mode == Mode.SELECT:
+			_own_click = true
+			return EditorPlugin.AFTER_GUI_INPUT_STOP
+		_pressed = false
+		return EditorPlugin.AFTER_GUI_INPUT_PASS
 	# Anything else (move arrows, selected point, empty while a point is
 	# selected) goes to the 3D editor so the translate widget can drag. An
 	# empty press that comes back without moving clears the selection.
