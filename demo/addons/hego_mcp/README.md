@@ -1,6 +1,6 @@
 # HEGo MCP
 
-Localhost MCP editor bridge for [HEGo](https://github.com/prickarz/hego). Lets AI coding agents inspect, edit, wire inputs for, manage presets on, and cook Houdini Digital Assets directly inside a running Godot editor without touching binary `parm_stash` blobs.
+Localhost MCP editor bridge for [HEGo](https://github.com/peterprickarz/hego). Lets AI coding agents inspect, edit, wire inputs for, manage presets on, and cook Houdini Digital Assets directly inside a running Godot editor without touching binary `parm_stash` blobs.
 
 ## Requirements
 
