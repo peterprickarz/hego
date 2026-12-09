@@ -1,14 +1,22 @@
 {
   "format_version": 1,
-  "source_fingerprint": "130eebafa987def1888d186d588a8380d97a6d855edee02d2fe838c620fedee8",
+  "source_fingerprint": "dfa0d403c6eb3b00520c323cf7ca447d653d8b9136055a7e1cff916486bf0053",
   "artifacts": {
     "bin/hego.windows.template_debug.x86_64.dll": {
-      "sha256": "ac290e4674201de8527346d92c147f9edf5b787dc153cdcae2c593414b6245ab",
-      "build_context": "platform=windows,target=template_debug,arch=x86_64,compiler=MSVC,hfs=22.0.429,hapi_headers_sha256=5ff6c095f34b18edf1b4300263324dbb060f3b9b60b5030da2a59aa0d699ebef"
+      "sha256": "8993fe0a373feab8e9cd03ea31263950b1909d6126353ef5df76d5b16e6feb34",
+      "build_context": "platform=windows,target=template_debug,arch=x86_64,compiler=MSVC 14.38.33130,hfs=22.0.429,hapi_headers_sha256=0f8c511e35c188e472a2a903e0c18f52b162facc136d56f1611bad18e6332cbd"
     },
     "bin/hego.windows.template_release.x86_64.dll": {
-      "sha256": "7c20f3a9674618faf49119d3eb97a4bd0f9f0bf0ac6fa32f798083ee2125c2e9",
-      "build_context": "platform=windows,target=template_release,arch=x86_64,compiler=MSVC,hfs=22.0.429,hapi_headers_sha256=5ff6c095f34b18edf1b4300263324dbb060f3b9b60b5030da2a59aa0d699ebef"
+      "sha256": "c51f37be31edbe6b647bf2b2e9859b0be23c2b005de4f4cb082eba3375412139",
+      "build_context": "platform=windows,target=template_release,arch=x86_64,compiler=MSVC 14.38.33130,hfs=22.0.429,hapi_headers_sha256=0f8c511e35c188e472a2a903e0c18f52b162facc136d56f1611bad18e6332cbd"
+    },
+    "bin/libhego.linux.template_debug.x86_64.so": {
+      "sha256": "fb49daa29c7eb8005573b55a653c88dca4385d1350689b4d8a222c49a049052a",
+      "build_context": "platform=linux,target=template_debug,arch=x86_64,compiler=hego-linux-compat,hfs=hfs22.0.429,hapi_headers_sha256=0f8c511e35c188e472a2a903e0c18f52b162facc136d56f1611bad18e6332cbd"
+    },
+    "bin/libhego.linux.template_release.x86_64.so": {
+      "sha256": "e707067ce74b03ed79bdb0620e2d769d2960a462fee08218297bd79b77bde142",
+      "build_context": "platform=linux,target=template_release,arch=x86_64,compiler=hego-linux-compat,hfs=hfs22.0.429,hapi_headers_sha256=0f8c511e35c188e472a2a903e0c18f52b162facc136d56f1611bad18e6332cbd"
     }
   }
 }
