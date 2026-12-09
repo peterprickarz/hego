@@ -63,7 +63,8 @@ var _save_palette_dialog: EditorFileDialog
 var _placeholder_icon: Texture2D
 var _paint_brush_defaults_provider := Callable()
 var _library_dirty := false
-var _last_fs_refresh_msec := 0
+var _refresh_timer := Timer.new()
+var _requested_icons := {}
 
 
 class _AssetGrid extends ItemList:
@@ -102,6 +103,9 @@ func _init() -> void:
 	library = LibraryScript.new()
 	_placeholder_icon = _make_placeholder_icon()
 	_build_ui()
+	_refresh_timer.one_shot = true
+	_refresh_timer.timeout.connect(_refresh_dirty_library)
+	add_child(_refresh_timer)
 
 
 func _enter_tree() -> void:
@@ -112,7 +116,9 @@ func _enter_tree() -> void:
 		var fs := EditorInterface.get_resource_filesystem()
 		if fs != null and not fs.filesystem_changed.is_connected(_on_filesystem_changed):
 			fs.filesystem_changed.connect(_on_filesystem_changed)
-	refresh_all()
+	refresh_stores()
+	_library_dirty = true
+	_refresh_dirty_library.call_deferred()
 
 
 func _exit_tree() -> void:
@@ -273,6 +279,7 @@ func refresh_sets() -> void:
 
 
 func refresh_library() -> void:
+	_library_dirty = false
 	library.refresh()
 	_rebuild_palettes()
 	# Default to Objects view automatically if project has Objects but no Species yet.
@@ -419,6 +426,8 @@ func _build_ui() -> void:
 	grid.custom_minimum_size.y = 180
 	grid.item_clicked.connect(_on_grid_item_clicked)
 	grid.item_activated.connect(_on_grid_item_activated)
+	# Item positions and scrollbar offsets are valid after the list lays itself out.
+	grid.draw.connect(_request_visible_icons, CONNECT_DEFERRED)
 	add_child(grid)
 	_grid = grid
 
@@ -523,8 +532,9 @@ func _rebuild_palettes() -> void:
 		_palette_pick.set_item_metadata(idx, str(p.path))
 
 
-func _rebuild_grid() -> void:
+func _rebuild_grid(rebuild_all_icons := false) -> void:
 	_grid.clear()
+	_requested_icons.clear()
 	_visible_paths.clear()
 	_path_to_grid_idx.clear()
 	var query := _search.text.strip_edges().to_lower()
@@ -539,13 +549,43 @@ func _rebuild_grid() -> void:
 			if not hay.contains(query):
 				continue
 		var path := str(entry.path)
-		var tex: Texture2D = baker.request_thumbnail(path) if baker != null else null
-		var idx := _grid.add_item(str(entry.name), tex if tex != null else _placeholder_icon)
+		var idx := _grid.add_item(str(entry.name), _placeholder_icon)
 		_grid.set_item_tooltip(idx, path)
 		_grid.set_item_metadata(idx, {"path": path, "kind": kind, "folder": str(entry.folder)})
 		_visible_paths.append(path)
 		_path_to_grid_idx[path] = idx
+		if rebuild_all_icons:
+			_request_icon(idx)
 	_refresh_grid_highlights()
+
+
+func _request_visible_icons() -> void:
+	if baker == null or not _grid.is_visible_in_tree() or _grid.item_count == 0:
+		return
+	var top := _grid.get_v_scroll_bar().value
+	var bottom := top + _grid.size.y
+	var first := 0
+	var end := _grid.item_count
+	while first < end:
+		var mid := (first + end) >> 1
+		if _grid.get_item_rect(mid).end.y <= top:
+			first = mid + 1
+		else:
+			end = mid
+	for idx in range(first, _grid.item_count):
+		if _grid.get_item_rect(idx).position.y >= bottom:
+			break
+		_request_icon(idx)
+
+
+func _request_icon(idx: int) -> void:
+	var path: String = _visible_paths[idx]
+	if _requested_icons.has(path):
+		return
+	_requested_icons[path] = true
+	var texture: Texture2D = baker.request_thumbnail(path)
+	if texture != null:
+		_grid.set_item_icon(idx, texture)
 
 
 func _refresh_grid_highlights() -> void:
@@ -724,7 +764,7 @@ func _on_new_menu_id(id: int) -> void:
 		2:
 			if baker != null:
 				baker.clear_cache()
-				_rebuild_grid()
+				_rebuild_grid(true)
 				set_status("Rebuilding thumbnails...")
 
 
@@ -811,25 +851,19 @@ func _on_thumbnail_ready(path: String, texture: Texture2D) -> void:
 
 
 func _on_filesystem_changed() -> void:
-	if not is_inside_tree():
-		return
-	var now := Time.get_ticks_msec()
-	if now - _last_fs_refresh_msec < 3000:
-		_library_dirty = true
-		return
-	if not is_visible_in_tree():
-		_library_dirty = true
-		return
-	_library_dirty = false
-	_last_fs_refresh_msec = now
-	refresh_library()
+	_library_dirty = true
+	if is_visible_in_tree() and _refresh_timer.is_stopped():
+		_refresh_timer.start(0.3)
+
+
+func _refresh_dirty_library() -> void:
+	if _library_dirty and is_visible_in_tree() and baker != null:
+		refresh_library()
 
 
 func _notification(what: int) -> void:
 	if what == NOTIFICATION_VISIBILITY_CHANGED and is_visible_in_tree() and _library_dirty:
-		_library_dirty = false
-		_last_fs_refresh_msec = Time.get_ticks_msec()
-		refresh_library()
+		_refresh_dirty_library.call_deferred()
 
 
 static func _edited_scene_root() -> Node:
