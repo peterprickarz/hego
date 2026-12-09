@@ -476,7 +476,7 @@ func erase_in_sphere(set_name: String, center: Vector3, radius: float, object_fi
 func configure_set(set_name: String, kind: String, locked := false) -> Dictionary:
 	if data_directory.is_empty():
 		return {"ok": false, "error": "no data directory"}
-	return _native_static("CopiaSets", "set_meta", [data_directory, set_name, kind, locked])
+	return _native_static("CopiaSets", "set_set_meta", [data_directory, set_name, kind, locked])
 
 
 ## Returns [code]{set_name: {kind, locked}}[/code] for every manifest entry and every set on disk.
@@ -772,7 +772,9 @@ func _load_blocking(update: Callable, timeout_sec: float) -> Dictionary:
 		_collect_tasks()
 		_drain_results()
 		_check_replacements()
-		if _update_needed:
+		# The sources stay put during a blocking load. Plan their sections once the
+		# current wave of directory reads has finished.
+		if _update_needed and _dir_requests.is_empty():
 			update.call()
 		_colliders.step(LOAD_NOW_BUDGET_USEC)
 		_drawer.step(LOAD_NOW_BUDGET_USEC)

@@ -71,7 +71,11 @@ func refresh() -> void:
 	_script_kind_cache[PLACEMENT_SCRIPT] = "placement"
 
 	var tres_files: Array[String] = []
-	_collect_tres("res://", tres_files)
+	var filesystem := EditorInterface.get_resource_filesystem() if Engine.is_editor_hint() else null
+	if filesystem != null and filesystem.get_filesystem() != null:
+		_collect_indexed_tres(filesystem.get_filesystem(), tres_files)
+	else:
+		_collect_tres("res://", tres_files)
 	for path in tres_files:
 		var kind := _classify_tres(path)
 		if kind.is_empty():
@@ -110,6 +114,17 @@ func categories_for(items: Array[Dictionary]) -> PackedStringArray:
 	var list := seen.keys()
 	list.sort()
 	return PackedStringArray(list)
+
+
+func _collect_indexed_tres(dir: EditorFileSystemDirectory, out: Array[String]) -> void:
+	for i in dir.get_file_count():
+		if dir.get_file_type(i) == &"Resource" and dir.get_file(i).ends_with(".tres"):
+			out.append(dir.get_file_path(i))
+	for i in dir.get_subdir_count():
+		var child := dir.get_subdir(i)
+		# Directory paths end with a slash.
+		if child.get_path() != "res://addons/":
+			_collect_indexed_tres(child, out)
 
 
 func _collect_tres(dir_path: String, out: Array[String]) -> void:
