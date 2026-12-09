@@ -24,6 +24,10 @@ The extension must also return `true` from `skips_output_handler` for
 `commit_cook` leaves reporting to its caller; the ordinary `handle` entry point still
 calls it and logs the result. This guards output replacement against Strata rejection;
 it does not roll back a successful Strata publication if a later extension or handler fails.
+An extension whose own dependencies can change while the fields are fetched passes a
+synchronous `accept_guard` Callable as `commit_cook(context, accept_guard)`. It runs after
+every asynchronous fetch and again at the transaction boundary; returning false rejects
+every target of the cook.
 
 Attribute contract and examples: `docs/strata/houdini.md`; the island
 demo's HDAs are documented in `docs/development/island_hda.md`.
@@ -35,7 +39,7 @@ Contribution cooks can opt into verified cache reuse after scene reload. In
 reject its failure. The path must name the authoritative saved HDA actually used by
 that cook. Save Session Sync definition edits first: the file hash cannot attest to
 an unsaved Houdini network or undeclared external dependencies. `commit_cook` checks
-that graph and definition bytes stayed unchanged during the cook and stores a receipt
+that graph, mesh and definition bytes stayed unchanged during the cook and stores a receipt
 with each contribution. A direct `publish` caller must obtain
 `cached_cook_evidence(host, cook_state)` and pass its successful `evidence` as the final
 argument; omitting it retains the ordinary recook-on-reload behavior.
@@ -43,14 +47,18 @@ argument; omitting it retains the ordinary recook-on-reload behavior.
 Before reusing an unchanged sibling, restore its upstream authoring fields, then call
 `HEGoStrataOutput.revalidate_cached_contribution(sibling, layer, definition_path)`.
 Success verifies the saved preset, input rows, graph points/connections/attributes,
-transforms, HDA file content, actual bounded terrain value/ownership/coverage images,
+mesh geometry, transforms, HDA file content, actual bounded terrain value/ownership/coverage images,
 target lattice/rules/order, and cached contribution bytes. It restores live source
 tokens and cycle-checked dependency read sets without changing samples, revisions or
 pending runtime edits. Subsequent checks use those tokens and graph/HDA/host proof;
 they do not recompose terrain snapshots again during the same session.
 
-This opt-in supports explicit `HEGoGraph3D` and bounded Strata inputs only; Include
-Children and other input kinds are rejected. Definitions are identified by content,
+This opt-in supports explicit `HEGoGraph3D`, `MeshInstance3D` and bounded Strata inputs
+only; Include Children and other input kinds are rejected. A mesh input is identified by
+what the mesh upload sends: per surface its vertex positions, colours and triangle
+indices in surface order, plus the instance's material attributes and transform. The
+mesh resource's path and identity are not part of it, so an unchanged mesh saved and
+reloaded still verifies. Definitions are identified by content,
 so the caller supplies the current path again after moving the project. There is no
 Houdini session or sibling cook involved in verification. Missing legacy receipts need
 one normal cook before saving; edited sources, definitions, producer parameters,

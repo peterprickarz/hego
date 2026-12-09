@@ -78,8 +78,10 @@ func handle(context: HEGoOutputContext) -> void:
 ## An HEGoCookExtension may await this in cook_commit, before Outputs is replaced, and return
 ## its result to reject that replacement on failure. Such callers must skip this output
 ## handler for that cook via skips_output_handler, so fields are fetched and published once.
+## Optional [param accept_guard] is a synchronous caller dependency check. It runs after
+## every asynchronous fetch and again at the transaction boundary; false rejects all targets.
 ## This method does not log the result; the caller decides how to report it.
-func commit_cook(context: HEGoOutputContext) -> Dictionary:
+func commit_cook(context: HEGoOutputContext, accept_guard: Callable = Callable()) -> Dictionary:
 	var host := context.host
 	# A cheap metadata probe first, so a cook whose volumes are not Strata's never pays for
 	# the full strict sample fetch.
@@ -105,7 +107,7 @@ func commit_cook(context: HEGoOutputContext) -> Dictionary:
 		return _refuse(host, fields, "The HEGo node's parameters, inputs or transform changed during this cook")
 	var proof := cached_cook_evidence(host, cook)
 	if not proof.ok: return _refuse(host, fields, proof.message)
-	var guard := func() -> bool: return signature(host) == cooked
+	var guard := func() -> bool: return signature(host) == cooked and (not accept_guard.is_valid() or bool(accept_guard.call()))
 	return publish(host, fields, cook.get(COOK_KEY, {}).get("inputs", []), cooked, guard, proof.evidence)
 
 
@@ -207,7 +209,7 @@ static func route_fields(host: Node, fields: Array) -> Dictionary:
 ## Opt-in reload proof for a contribution cook. Call from cook_prepare after input rows are
 ## finalized, before any uploads. The supplied file must be the authoritative saved definition
 ## used by this cook (unsaved Session Sync networks cannot be proven by its file hash).
-## Only explicit graph and bounded Strata input rows are supported; unsupported inputs reject
+## Explicit graphs, meshes and bounded Strata input rows are supported; unsupported inputs reject
 ## this opt-in, while ordinary bridge publication remains available without reload receipts.
 ## The current file path is runtime-only: portable receipts contain its content hash.
 static func prepare_cached_contribution(host: Node, cook: Dictionary, definition_path: String) -> Dictionary:
@@ -248,6 +250,16 @@ static func _reload_producer(host: Node, definition_path: String) -> Dictionary:
 				descriptors.append(source)
 			elif node is HEGoGraph3D:
 				descriptors.append({"path": String(path), "graph": StrataContributions.content_digest([node.points, node.connections, node.point_attribs, node.connection_attribs, node.global_transform])})
+			elif node is MeshInstance3D and node.mesh != null:
+				var surfaces: Array = []
+				for index in node.mesh.get_surface_count():
+					var arrays: Array = node.mesh.surface_get_arrays(index)
+					if arrays.size() != Mesh.ARRAY_MAX: return {"ok": false, "message": "Reload proof mesh surface cannot be read: " + String(path)}
+					# Match the native mesh upload: positions, colours, triangle indices,
+					# surface order and explicit instance material attributes. Resource
+					# identity/path is not geometry and changes on an unchanged save/reload.
+					surfaces.append([arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_COLOR], arrays[Mesh.ARRAY_INDEX]])
+				descriptors.append({"path": String(path), "mesh": StrataContributions.content_digest([surfaces, HEGoInputNodes._material_attribs(node), node.global_transform])})
 			else:
 				return {"ok": false, "message": "Reload proof input is missing or unsupported: " + String(path)}
 	var stable := signature(host).duplicate(true)
@@ -264,8 +276,8 @@ static func _snapshot_digest(snapshot: Dictionary) -> String:
 	return StrataContributions.content_digest([snapshot.fields, snapshot.token.mode, identities, snapshot.token.bounds, snapshot.token.transform])
 
 
-## Checks the prepared graph/definition against their current bytes and seals the *actual*
-## uploaded terrain snapshots. A graph edited during the cook cannot bless older output.
+## Checks the prepared graph/mesh/definition against their current bytes and seals the *actual*
+## uploaded terrain snapshots. An input edited during the cook cannot bless older output.
 ## Public for extensions/tests that publish already-fetched fields via publish(..., evidence).
 static func cached_cook_evidence(host: Node, cook: Dictionary) -> Dictionary:
 	var state: Dictionary = cook.get(COOK_KEY, {})
@@ -273,7 +285,7 @@ static func cached_cook_evidence(host: Node, cook: Dictionary) -> Dictionary:
 	var prepared: Dictionary = state.reload_prepared
 	var current := _reload_producer(host, prepared.definition_path)
 	if not current.ok: return current
-	if current.producer != prepared.producer: return {"ok": false, "message": "Contribution graph, definition or input rows changed during cook"}
+	if current.producer != prepared.producer: return {"ok": false, "message": "Contribution graph, mesh, definition or input rows changed during cook"}
 	var snapshots: Array = state.get("inputs", [])
 	var expected: Array = prepared.producer.terrain_inputs
 	if snapshots.size() != expected.size(): return {"ok": false, "message": "Reload proof does not cover every uploaded terrain input"}

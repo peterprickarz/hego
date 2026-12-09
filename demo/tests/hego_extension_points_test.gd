@@ -3,12 +3,72 @@ extends SceneTree
 ## Strata results are fabricated and published through HEGoStrataOutput.publish, the entry
 ## point the bridge's output handler hands a fetched cook to.
 ## About 3 seconds headless on the Windows workstation. Includes persisted reload proofs,
-## input races, corrupt-cache rejection and session dependency rebinding; no Houdini session.
+## graph/mesh input races, corrupt-cache rejection and session dependency rebinding; no Houdini session.
 ## Needs a project with addons/hego, addons/strata and addons/hego_strata;
 ## demo/tests/addon_split_runner.py stages one.
 
 var checks := 0
 var failures := 0
+
+
+func receiver_fixture(offset := 0.0, reversed := false) -> ArrayMesh:
+	var arrays := []; arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = PackedVector3Array([Vector3(offset, 0, 0), Vector3(2, 0, 0), Vector3(0, 0, 2)])
+	arrays[Mesh.ARRAY_COLOR] = PackedColorArray([Color.WHITE, Color.WHITE, Color.WHITE])
+	arrays[Mesh.ARRAY_INDEX] = PackedInt32Array([0, 2, 1] if reversed else [0, 1, 2])
+	var mesh := ArrayMesh.new(); mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	return mesh
+
+
+func mesh_reload_proofs() -> void:
+	# Artificial mesh/terrain fixtures check the bridge contract without Houdini.
+	var definition := "user://mesh_reload_proof.hda"
+	var saved := "user://mesh_reload_proof.res"
+	var mesh_path := "user://mesh_reload_receiver.res"
+	var file := FileAccess.open(definition, FileAccess.WRITE); file.store_string("mesh proof fixture"); file.close()
+	var scene := Node3D.new(); root.add_child(scene)
+	var terrain := StrataTerrain3D.new(); terrain.name = "Terrain"; terrain.set_preview_enabled(false); terrain.base_bounds = Rect2(0, 0, 4, 4)
+	var source := StrataLayer.new(); source.name = "Source"; terrain.add_child(source)
+	var flat := Image.create(5, 5, false, Image.FORMAT_RF); flat.fill(Color(4, 0, 0, 1)); source.data.replace_dense(&"height", Vector2i.ZERO, flat)
+	var layer := StrataLayer.new(); layer.name = "Shared"; layer.procedural = true; layer.contribution_spacing = 1.0
+	layer.contribution_rules = {"height": {"merge": "min", "composition": "add"}}; terrain.add_child(layer); scene.add_child(terrain)
+	var receiver := MeshInstance3D.new(); receiver.name = "Receiver"; receiver.mesh = receiver_fixture(); scene.add_child(receiver)
+	var host := HEGoNode3D.new(); host.name = "River"; host.asset_name = "Sop/mesh_proof_fixture"; scene.add_child(host)
+	var settings := {"terrain_input": true, "terrain_bounds": Rect2(0, 0, 4, 4), "terrain_spacing": 1.0}
+	host.input_stash = [{"inputs": ["../Terrain/Source"], "settings": settings}, {"inputs": ["../Receiver"], "settings": {}}]
+	var cook := proof_cook(host, source, settings, definition)
+	var evidence := HEGoStrataOutput.cached_cook_evidence(host, cook)
+	check(evidence.ok, "mesh input seals uploaded terrain evidence")
+	receiver.position.x = 1.0
+	check(not HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "mesh transform edit during cook rejects older output")
+	receiver.position.x = 0.0
+	var same_mesh := receiver.mesh as ArrayMesh
+	var changed := receiver_fixture(0.25)
+	same_mesh.clear_surfaces(); same_mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, changed.surface_get_arrays(0))
+	check(not HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "in-place mesh vertex edit rejects proof despite stable resource identity")
+	receiver.mesh = receiver_fixture()
+	check(HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "identical replacement mesh preserves content proof")
+	var result := HEGoStrataOutput.publish(host, [shared_volume(-2.0)], cook.hego_strata.inputs, HEGoStrataOutput.signature(host), Callable(), evidence.evidence)
+	check(result.ok, "mesh-dependent contribution publishes with evidence")
+	var key := String(host.get_meta(HEGoStrataOutput.CONTRIBUTOR_META))
+	check(ResourceSaver.save(layer.contributions[key], saved) == OK and ResourceSaver.save(receiver.mesh, mesh_path) == OK, "mesh and contribution can be saved independently")
+	receiver.mesh = ResourceLoader.load(mesh_path, "", ResourceLoader.CACHE_MODE_IGNORE)
+	var record := load_proof(layer, key, saved)
+	check(HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok and not record.stale, "identical saved mesh verifies after resource identity/path changes")
+	receiver.position.z = 1.0
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "verified-session path detects receiver transform changes")
+	receiver.position.z = 0.0
+	receiver.mesh = receiver_fixture(0.5)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "replacement receiver geometry rejects cached contribution")
+	receiver.mesh = receiver_fixture(0.0, true)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "changed mesh triangle topology rejects cached contribution")
+	receiver.mesh = null
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "missing mesh resource rejects cached contribution")
+	receiver.mesh = receiver_fixture(); scene.remove_child(receiver)
+	check(not HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "missing mesh node rejects cached contribution")
+	scene.add_child(receiver)
+	check(HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "restoring identical explicit mesh input restores verification")
+	scene.free()
 
 
 class RefusingExtension extends HEGoCookExtension:
@@ -243,6 +303,7 @@ func run() -> void:
 
 	scene.free()
 	reload_proofs()
+	mesh_reload_proofs()
 	print("HEGO_EXTENSION_POINTS_TEST: %s (%d checks, %d failures)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
 	quit(0 if failures == 0 else 1)
 
@@ -250,7 +311,7 @@ func run() -> void:
 func proof_cook(host: HEGoNode3D, source: StrataLayer, settings: Dictionary, definition: String) -> Dictionary:
 	var cook := {}
 	var prepared := HEGoStrataOutput.prepare_cached_contribution(host, cook, definition)
-	check(prepared.ok, "bounded graph/terrain producer prepares reload evidence")
+	check(prepared.ok, "explicit inputs and bounded terrain prepare reload evidence")
 	var snapshot := HEGoStrataInput.snapshot(source, settings)
 	snapshot.reload_source = HEGoStrataOutput.reload_source(host, source, settings)
 	HEGoStrataOutput.record_input(cook, snapshot)
