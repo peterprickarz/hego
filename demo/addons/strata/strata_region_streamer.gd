@@ -22,7 +22,13 @@ extends Node
 
 ## The renderer (StrataRenderer or a duck-typed stand-in).
 @export var renderer: Node
-@export var data: StrataRuntimeData
+## The bake to stream. Left empty under a StrataTerrain3D, the terrain's bake is used and
+## followed (see [member auto_start]); that bake belongs to the terrain's storage, so it is
+## not saved with the scene. Only data assigned here is.
+@export var data: StrataRuntimeData:
+	set(value):
+		data = value
+		_data_from_terrain = false
 @export var camera: Camera3D
 ## Tier radii in metres from the camera to the closest point of a region. 0 = automatic:
 ## 2.5 and 8 region extents.
@@ -49,6 +55,11 @@ extends Node
 @export var auto_start := true
 var _terrain: Node3D
 var _materials: Array[StrataMaterial] = []
+# data is the terrain's bake, taken at auto start or after a new bake, not assigned. Packing
+# the scene then would embed a whole copy of the bake whenever that object has no file path
+# (a local update published in memory only), and the next run would stream the stale copy
+# instead of the terrain's bake.
+var _data_from_terrain := false
 
 ## Threaded loads in flight are capped at this many times loads_per_frame.
 const IN_FLIGHT_FACTOR := 4
@@ -158,7 +169,7 @@ func _auto_start() -> void:
 	var source := _find_source()
 	if source == null: return
 	if _terrain != null:
-		if data == null: data = _terrain.get("runtime_data")
+		if data == null: _take_terrain_data()
 		_materials.assign(_terrain.get("editor_materials"))
 		if not _terrain.is_connected(&"runtime_data_changed", _on_terrain_bake): _terrain.connect(&"runtime_data_changed", _on_terrain_bake)
 		if _terrain.has_signal(&"runtime_regions_updated") and not _terrain.is_connected(&"runtime_regions_updated", _on_terrain_regions): _terrain.connect(&"runtime_regions_updated", _on_terrain_regions)
@@ -185,9 +196,17 @@ func _find_source() -> Node3D:
 
 func _on_terrain_bake() -> void:
 	if not is_instance_valid(_terrain) or renderer == null: return
-	data = _terrain.get("runtime_data")
+	_take_terrain_data()
 	var source: Node3D = _source if is_instance_valid(_source) else _terrain
 	if data != null and not start(source, _materials): push_warning("StrataRegionStreamer: the renderer rejected the new bake.")
+
+func _take_terrain_data() -> void:
+	data = _terrain.get("runtime_data")
+	_data_from_terrain = data != null
+
+func _validate_property(property: Dictionary) -> void:
+	if property.name == "data" and _data_from_terrain:
+		property.usage &= ~PROPERTY_USAGE_STORAGE
 
 func _on_terrain_regions(regions: Array, _areas: Array, coarse_changed: bool) -> void:
 	if is_instance_valid(_terrain) and _terrain.get("runtime_data") == data: refresh_regions(regions, coarse_changed)

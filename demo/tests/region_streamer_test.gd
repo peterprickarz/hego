@@ -294,4 +294,37 @@ func run() -> void:
 	flat.mip_levels = 1
 	make_streamer(flat)
 	check(streamer.start(source, materials) and stub.residency.far_slots == 0, "no far mips, no far slots")
+	terrain_bake_is_not_saved(flat)
 	finish("region_streamer_test")
+
+static func saves_data(packed: PackedScene, node_name: String) -> bool:
+	var state := packed.get_state()
+	for node in state.get_node_count():
+		if state.get_node_name(node) != node_name: continue
+		for property in state.get_node_property_count(node):
+			if state.get_node_property_name(node, property) == &"data": return true
+	return false
+
+## A streamer under a terrain streams the terrain's bake without owning it: a scene packed after
+## the automatic start, or after a new bake, leaves the bake to the terrain's storage. Data
+## assigned to the streamer is its own and is saved.
+func terrain_bake_is_not_saved(bake: StrataRuntimeData) -> void:
+	var terrain := StrataTerrain3D.new(); terrain.name = "Terrain"; terrain.set_preview_enabled(false)
+	terrain.runtime_data = bake
+	root.add_child(terrain)
+	var renderer := StubRenderer.new(); renderer.name = "Renderer"
+	var owned := StrataRegionStreamer.new(); owned.name = "Streamer"; owned.renderer = renderer
+	terrain.add_child(renderer); terrain.add_child(owned); owned.owner = terrain
+	owned.set_process(false)
+	# Headless, _ready() never starts the streamer; start it as a display would.
+	owned._auto_start()
+	check(owned.is_started() and owned.data == bake, "the automatic start streams the terrain's bake")
+	var packed := PackedScene.new()
+	check(packed.pack(terrain) == OK and not saves_data(packed, "Streamer"), "a scene packed after the automatic start does not embed the terrain's bake")
+	var rebake := bake.duplicate_runtime(false)
+	terrain.runtime_data = rebake; terrain.runtime_data_changed.emit()
+	check(owned.data == rebake and packed.pack(terrain) == OK and not saves_data(packed, "Streamer"), "a new bake the streamer follows is not saved with the scene either")
+	owned.data = bake
+	check(packed.pack(terrain) == OK and saves_data(packed, "Streamer"), "data assigned to the streamer is saved with the scene")
+	owned.stop()
+	terrain.free()
