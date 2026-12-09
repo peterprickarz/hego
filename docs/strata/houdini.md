@@ -47,6 +47,11 @@ panel's **Auto Cook**, and cooks only when you press **Recook** or call `cook()`
 also strict: an input layer that is missing or cannot be sent fails the whole cook rather
 than being skipped.
 
+For a terrain upload over Session Sync, select **Auto Update** in Houdini. In **Manual**
+mode Houdini can report that a cook finished before its heightfield volume is ready.
+HEGo then reports the source layer path, field and grid dimensions, and keeps the previous
+input and output. Switch to **Auto Update** and press **Recook** in the HEGo panel.
+
 ## What the HDA receives
 
 Each channel arrives as a scalar heightfield volume named after the channel, together with
@@ -282,7 +287,7 @@ The material HDA works on the terrain's own lattice, up to 4097 samples per axis
 every output on exactly the lattice it receives; a 4097-sample cook takes about 75 s and
 about 12 GB of memory. The island sends it at the terrain's 1 m spacing (4097 samples); a
 lattice above 4097 samples per axis is cooked in overlapping tiles and published as one
-result (see [island material distribution](../development/island_material_distribution.md)).
+result.
 
 `HEGo_IslandErosion` footpath parameters:
 

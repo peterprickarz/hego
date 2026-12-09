@@ -3,9 +3,9 @@
 The store node, the source node and the three resource classes document their members in the inspector and in
 Godot's built-in help. This page lists them in one place and says which properties need a build.
 "Build" means the descriptor the native build reads changes, so the built cells that used the
-object are stale; "load" means the value is applied when a cell loads and needs no build. The
-native side is specified in the [design specification](../development/copia_design.md). The HEGo
-bridge classes are in the class reference: {ref}`HEGoCopiaInput<class_HEGoCopiaInput>` and
+object are stale; "load" means the value is applied when a cell loads and needs no build. The HEGo
+bridge is described in [Copia and Houdini](houdini.md), and its classes are in the class
+reference: {ref}`HEGoCopiaInput<class_HEGoCopiaInput>` and
 {ref}`HEGoCopiaOutput<class_HEGoCopiaOutput>`.
 
 Scale, where a rule compares it, is the length of an instance's basis Y column.
@@ -148,8 +148,7 @@ The instance's scale applies to the shapes when the store creates the bodies.
 | `impostor_min_scale` | `float` | `impostor_min_scale` |
 | `impostor_batch_size` | `float` | `render.impostor_batch_size` when `impostor` is true, else 0 |
 
-There is no `hash` key: the design page says the build then uses the SHA-256 of these fields as
-it reads them. Without `render`, the values of a default `CopiaRenderSettings` are used.
+There is no `hash` key: the build then uses the SHA-256 of these fields as it reads them. Without `render`, the values of a default `CopiaRenderSettings` are used.
 
 ## CopiaStore3D
 
@@ -207,7 +206,7 @@ layers, cull margin, materials, the impostor swap distance) to the live groups a
 build: the node compares the object's draw params with the previous ones and passes only the keys
 that differ, one `CopiaDrawer.set_groups_params` call per range scale, and the drawer makes only
 the server calls those keys need. Changing `extra_cull_margin` on 100 groups of 50 single
-instances took about 0.5 ms instead of 8.4 ms (see the design page, "`CopiaDrawer`"). A change of
+instances took about 0.5 ms instead of 8.4 ms. A change of
 the physics shapes, layers or mask reloads that object's colliders.
 
 Streaming:
@@ -278,7 +277,7 @@ How streaming works:
   the quality and creation priority of each group) is made by a native `CopiaStreamer` the node
   owns; the node resolves the objects, starts the reads and does the server work. An update
   costs a few microseconds when no source moved more than `movement_threshold`, and well under a
-  millisecond when one did (see the design page, "CopiaStreamer"). `CopiaStreamer` is an
+  millisecond when one did. `CopiaStreamer` is an
   internal helper of the node, not meant to be used on its own.
 
 Configuration warnings: no or missing data directory, `unload_margin` not above `load_margin`,
@@ -421,7 +420,3 @@ view.
 Limits. Every view replaces the material, so alpha-cutout foliage draws as solid cards and
 vertex animation (wind) stops. The views are drawn with both faces. A low-LOD shadow twin takes
 the view's material as well; it only draws shadows.
-
-## Not written yet
-
-The HEGo bridge. See `docs/development/copia_design.md`.
