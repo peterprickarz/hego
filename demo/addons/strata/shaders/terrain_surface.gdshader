@@ -20,7 +20,7 @@ uniform int top_texture_slots[32];
 uniform float top_uv_scales[32];
 // Per-material axis-weight exponent, shared by color, normal and ORMH (1-64).
 uniform float triplanar_sharpnesses[32];
-// Per-material projection: 0 triplanar, 1 biplanar, 2 sides (X+Z), 3 top (Y).
+// Per-material projection: 2 sides (X+Z), 3 top (Y), otherwise biplanar (the two dominant axes).
 uniform int projection_modes[32];
 uniform float material_displacement[32];
 uniform float top_material_displacement[32];
@@ -132,7 +132,6 @@ uniform float uv_far_distance = 128.0;
 uniform bool cell_bombing = false;
 uniform float cell_bombing_size = 1.0;
 uniform bool debug_lod = false;
-uniform bool debug_surface_writers = false;
 uniform bool debug_discarded = false;
 instance uniform vec2 patch_uv_origin = vec2(0.0);
 instance uniform float patch_uv_scale = 1.0;
@@ -150,6 +149,11 @@ uniform bool direct_bombing = true;
 #define STRATA_DIRECT_BOMBING direct_bombing
 #include "terrain_bombing.gdshaderinc"
 #include "terrain_triplanar.gdshaderinc"
+#ifdef STRATA_MATERIAL_HOOKS
+// StrataRenderer replaces the next line with terrain_material_hooks.gdshaderinc
+// and the functions generated from StrataMaterial.custom_fragment_code.
+STRATA_MATERIAL_HOOK_FUNCTIONS
+#endif
 #include "terrain_surface_core.gdshaderinc"
 
 float uv_blend(vec3 base_point) {
@@ -165,9 +169,9 @@ vec2 endpoint_field_uv(vec2 position, vec2 origin, vec2 size, ivec2 dimensions) 
 #ifdef STRATA_SURFACE_CACHE
 // The surface cache (StrataSurfaceCache, StrataRenderSettings.surface_cache_*): a sparse virtual
 // texture of the resolved terrain surface, read through strata_virtual_texture.gdshaderinc.
-// The atlas arrays hold, per slot: albedo (sRGB) and AO, octahedral normal with roughness and
-// metallic, base height and material relief at the cell corners (two layers per atlas layer),
-// and how much of each cell surface writers replaced.
+// The atlas arrays hold, per slot: albedo (sRGB) with roughness and the normal's x and z; base
+// height and material relief at the cell corners sit in the height cache (the same pages, its
+// own page table and atlas: vt_height_*).
 uniform sampler2D vt_page_table : filter_nearest, repeat_disable;
 uniform sampler2DArray vt_albedo : filter_nearest, repeat_disable;
 uniform sampler2DArray vt_normal : filter_nearest, repeat_disable;
@@ -177,7 +181,9 @@ uniform sampler2DArray vt_albedo_anisotropic : filter_linear_mipmap_anisotropic,
 uniform sampler2DArray vt_normal_anisotropic : filter_linear_mipmap_anisotropic, repeat_disable;
 uniform sampler2DArray vt_height : filter_nearest, repeat_disable;
 uniform sampler2DArray vt_height_linear : filter_linear, repeat_disable;
-uniform sampler2DArray vt_cover : filter_nearest, repeat_disable;
+uniform sampler2D vt_height_table : filter_nearest, repeat_disable;
+// Slots per side of the height atlas, the finest mip the height cache holds.
+uniform ivec4 vt_height_layout = ivec4(0);
 uniform vec4 vt_params = vec4(0.0);
 uniform ivec4 vt_layout = ivec4(0);
 // Mip whose cells match the displaced vertex spacing: the mesh carries its relief (-1: none).
@@ -190,6 +196,8 @@ uniform float surface_cache_bake_lod_bias = -1.0;
 #define STRATA_VT_TABLE vt_page_table
 #define STRATA_VT_PARAMS vt_params
 #define STRATA_VT_LAYOUT vt_layout
+#define STRATA_VT_HEIGHT_TABLE vt_height_table
+#define STRATA_VT_HEIGHT_LAYOUT vt_height_layout
 #include "strata_virtual_texture.gdshaderinc"
 
 // Relief of a mip at an atlas position, bilinear between the cell corners (texel g holds the
@@ -208,7 +216,7 @@ float vt_relief_cell(vec3 at) {
 bool vt_relief(vec2 position, out float relief) {
 	relief = 0.0;
 	vec3 at;
-	if (vt_relief_mip < 0 || !strata_vt_locate(position, vt_relief_mip, at)) { return false; }
+	if (vt_relief_mip < 0 || !strata_vt_locate_height(position, vt_relief_mip, at)) { return false; }
 	ivec2 first = ivec2(floor(at.xy));
 	vec2 f = at.xy - vec2(first);
 	int layer = int(at.z);
@@ -258,11 +266,11 @@ float terrain_parallax_fade(float view_distance, float reach, float footprint) {
 bool terrain_parallax_sample(vec2 position, int level, int mesh_level, float mesh_fade, float amplitude, out float relief) {
 	relief = 0.0;
 	vec3 at;
-	if (!strata_vt_locate(position, level, at)) { return false; }
+	if (!strata_vt_locate_height(position, level, at)) { return false; }
 	float fine = parallax_mode == 2 ? vt_relief_cell(at) : vt_relief_linear(at);
 	float mesh = 0.0;
 	if (mesh_fade > 0.0) {
-		if (!strata_vt_locate(position, mesh_level, at)) { return false; }
+		if (!strata_vt_locate_height(position, mesh_level, at)) { return false; }
 		mesh = vt_relief_linear(at) * mesh_fade;
 	}
 	relief = clamp((fine - mesh) * amplitude, -parallax_depth, parallax_depth);
@@ -310,13 +318,13 @@ vec2 terrain_parallax(vec2 position, vec3 base_point, vec3 normal, vec3 view, fl
 	// Where the mesh is fading out, the ray can carry the share of a coarser
 	// page that is no longer displaced. This also covers pages beyond the mesh.
 	int limit = (parallax_mode == 3 && mesh_fade < 1.0) ? top + 1 : mesh_level;
-	while (level < limit && !strata_vt_locate(position, level, probe)) { level++; }
+	while (level < limit && !strata_vt_locate_height(position, level, probe)) { level++; }
 	if (level >= limit) { return position; }
 	if (parallax_mode == 3 && level >= mesh_level) {
 		fade *= 1.0 - mesh_fade;
 		mesh_fade = 0.0;
 	}
-	if (mesh_fade > 0.0 && !strata_vt_locate(position, mesh_level, probe)) { return position; }
+	if (mesh_fade > 0.0 && !strata_vt_locate_height(position, mesh_level, probe)) { return position; }
 	float texel = vt_params.x * exp2(float(level));
 	// One step per cell crossed (columns: finer, so thin ones are not stepped over).
 	float crossed = 2.0 * reach / texel * (parallax_mode == 2 ? 1.5 : 1.0);
@@ -352,34 +360,16 @@ vec3 surface_cache_srgb_to_linear(vec3 c) {
 	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 }
 
-vec3 surface_cache_octahedral_decode(vec2 encoded) {
-	vec2 e = encoded * 2.0 - 1.0;
-	vec3 n = vec3(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
-	if (n.y < 0.0) { n.xz = (vec2(1.0) - abs(n.zx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.z >= 0.0 ? 1.0 : -1.0); }
-	return normalize(n);
-}
-
-// Surface writers (StrataSurfaceWriter) for pixels the terrain shades itself: where they
-// covered a cell, the cache holds the composited surface, and the terrain takes it from there
-// (as an Unreal landscape samples its runtime virtual texture). Read from the finest resident
-// page at or above the footprint's mip. Returns the coverage (0: no writer, or no page yet).
-float vt_writers(vec2 position, float footprint, out vec4 albedo, out vec4 normal_data) {
-	albedo = vec4(0.0); normal_data = vec4(0.0);
-	if (vt_params.y <= 0.0) { return 0.0; }
-	vec3 at;
-	if (strata_vt_find(position, strata_vt_footprint_mip(footprint, surface_cache_lod_bias), at) < 0) { return 0.0; }
-	ivec3 texel = ivec3(ivec2(floor(at.xy)), int(at.z));
-	float cover = texelFetch(vt_cover, texel, 0).r;
-	if (cover <= 0.0) { return 0.0; }
-	albedo = texelFetch(vt_albedo, texel, 0);
-	normal_data = texelFetch(vt_normal, texel, 0);
-	return cover;
+// The terrain-local normal of a normal atlas texel (x and z; y is positive).
+vec3 surface_cache_normal_decode(vec2 encoded) {
+	vec2 xz = encoded * 2.0 - 1.0;
+	return normalize(vec3(xz.x, sqrt(max(1.0 - dot(xz, xz), 0.0)), xz.y));
 }
 
 // Shading from the cache (StrataRenderSettings.surface_cache_shading): the resolved surface of
-// the mips around the pixel footprint, filtered by surface_cache_filter.
+// the mips around the pixel footprint, filtered by surface_cache_filter. The terrain takes its
+// whole surface from there, surface writers (StrataSurfaceWriter) included, on every slope.
 uniform bool surface_cache_shading = false;
-uniform float surface_cache_shading_min_normal_y = 0.7071;
 // 0 nearest cell, two mips blended (the materials' nearest-texel, linear-mipmap filtering);
 // 1 bilinear in the nearest mip; 2 bilinear, two mips blended; 3 anisotropic: the mip of the
 // footprint's short axis (up to surface_cache_anisotropy times finer), sampled along the long one.
@@ -418,9 +408,6 @@ void vt_fetch(vec3 at, vec2 axis_x, vec2 axis_y, out vec4 a, out vec4 n) {
 	n = textureLod(vt_normal_linear, uv, 0.0);
 }
 
-// The resolved surface at a terrain-local position whose pixel extends over axis_x and axis_y
-// (metres). A missing page falls back one mip; past that the pixel is shaded directly (false),
-// so missing pages never show as blur.
 // The mip vt_surface() reads first for a pixel extending over axis_x and axis_y with lod
 // [param bias], and t the share of the next mip blended in (0 with the Linear filter, which
 // takes the nearest mip).
@@ -439,27 +426,31 @@ int vt_surface_level(vec2 axis_x, vec2 axis_y, float bias, out float t) {
 	return k0;
 }
 
-bool vt_surface(vec2 position, vec2 axis_x, vec2 axis_y, out vec3 color, out vec3 orm, out vec3 normal) {
-	color = vec3(0.0); orm = vec3(1.0, 1.0, 0.0); normal = vec3(0.0, 1.0, 0.0);
+// The resolved surface at a terrain-local position whose pixel extends over axis_x and axis_y
+// (metres): linear albedo, roughness and the terrain-local normal. While its page is missing the
+// finest resident coarser one stands in (the coarsest mips stay resident). False only where no
+// mip holds the position: before the coarsest pages are filled, or outside the terrain.
+bool vt_surface(vec2 position, vec2 axis_x, vec2 axis_y, out vec3 color, out float roughness, out vec3 normal) {
+	color = vec3(0.0); roughness = 1.0; normal = vec3(0.0, 1.0, 0.0);
 	if (vt_params.y <= 0.0) { return false; }
-	int top = int(vt_params.w);
 	float t;
-	int k0 = vt_surface_level(axis_x, axis_y, surface_cache_lod_bias, t);
+	int wanted = vt_surface_level(axis_x, axis_y, surface_cache_lod_bias, t);
 	vec3 at;
-	if (!strata_vt_locate(position, k0, at)) {
-		k0++; t = 0.0;
-		if (k0 > top || !strata_vt_locate(position, k0, at)) { return false; }
-	}
+	int k0 = strata_vt_find(position, wanted, at);
+	if (k0 < 0) { return false; }
+	if (k0 > wanted) { t = 0.0; }
 	float cell = vt_params.x * exp2(float(k0));
 	vec4 a; vec4 n;
 	vt_fetch(at, axis_x / cell, axis_y / cell, a, n);
-	color = surface_cache_srgb_to_linear(a.rgb); orm = vec3(a.a, n.b, n.a); normal = surface_cache_octahedral_decode(n.rg);
+	color = surface_cache_srgb_to_linear(a.rgb); roughness = a.a;
+	vec2 normal_xz = n.rg;
 	if (t > 0.0 && strata_vt_locate(position, k0 + 1, at)) {
 		vt_fetch(at, axis_x / (cell * 2.0), axis_y / (cell * 2.0), a, n);
 		color = mix(color, surface_cache_srgb_to_linear(a.rgb), t);
-		orm = mix(orm, vec3(a.a, n.b, n.a), t);
-		normal = normalize(mix(normal, surface_cache_octahedral_decode(n.rg), t));
+		roughness = mix(roughness, a.a, t);
+		normal_xz = mix(normal_xz, n.rg, t);
 	}
+	normal = surface_cache_normal_decode(normal_xz);
 	return true;
 }
 
@@ -506,8 +497,7 @@ vec3 surface_cache_debug_color(vec2 position, vec2 axis_x, vec2 axis_y, vec3 alb
 		color = mix(vec3(0.12), vec3(1.0), surface_cache_debug_hash(ivec3(page, found)));
 	} else if (surface_cache_debug_view == 3) {
 		if (found > wanted) {
-			// Its page is missing: a coarser mip stands in (orange one mip, red two or more; past
-			// one, vt_surface() shades the pixel directly).
+			// Its page is missing: a coarser mip stands in (orange one mip, red two or more).
 			color = found - wanted > 1 ? vec3(1.0, 0.05, 0.05) : vec3(1.0, 0.5, 0.0);
 		} else if (state == 2) {
 			color = vec3(1.0, 0.9, 0.1);	// stale, not yet filled again
@@ -563,11 +553,6 @@ float terrain_ao_overlay(vec3 local_point, vec3 local_dx, vec3 local_dy, float v
 	return mix(1.0, occlusion, fade);
 }
 
-#ifdef STRATA_MATERIAL_HOOKS
-// StrataRenderer replaces the next line with terrain_material_hooks.gdshaderinc
-// and the functions generated from StrataMaterial.custom_fragment_code.
-STRATA_MATERIAL_HOOK_FUNCTIONS
-#endif
 
 #ifdef STRATA_RELIEF_SUN_SHADOW
 // World direction towards the terrain's assigned sun. Zero disables the trace.
@@ -704,179 +689,36 @@ void fragment() {
 	// Shading from the surface cache. Each mip holds the far UV blend of its footprint, so with
 	// cache shading every pixel blends by footprint.
 	bool from_cache = false;
-	vec3 cache_color = vec3(0.0); vec3 cache_orm = vec3(0.0); vec3 cache_normal = vec3(0.0, 1.0, 0.0);
+	vec3 cache_color = vec3(0.0); float cache_roughness = 1.0; vec3 cache_normal = vec3(0.0, 1.0, 0.0);
 #ifdef STRATA_SURFACE_CACHE
 	if (surface_cache_shading) {
 		float footprint = max(length(point_dx.xz), length(point_dy.xz));
 		far_mix = uv_blend_footprint(footprint);
-		vec3 raw_face = cross(point_dx, point_dy);
-		float face_len2 = dot(raw_face, raw_face);
-		float face_normal_y = face_len2 > 1e-16 ? abs(raw_face.y) * inversesqrt(face_len2) : projection_normal.y;
-		if (min(projection_normal.y, face_normal_y) >= surface_cache_shading_min_normal_y) {
-			from_cache = vt_surface(surface_position, point_dx.xz, point_dy.xz, cache_color, cache_orm, cache_normal);
-		}
+		from_cache = vt_surface(surface_position, point_dx.xz, point_dy.xz, cache_color, cache_roughness, cache_normal);
 	}
 #endif
 	// Keep lighting smooth independently of canonical triangle height sampling.
 	vec2 gradient = base_shading_gradient(surface_position, smooth_gradient);
 	vec3 geometric_normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
-#ifdef STRATA_MATERIAL_HOOKS
+	// The surface the cache holds includes the materials' custom fragment code, evaluated without
+	// a camera; pixels shaded here (cache shading off, or before the coarsest pages are filled)
+	// get it with the fragment's view.
 	vec3 emission = vec3(0.0);
-	// Materials with custom code are completed one by one before blending, so this
-	// variant keeps the per-slot loop inline (terrain_surface_evaluate() is the plain path).
-	ivec4 ids; vec4 weights;
-	terrain_blend(surface_position, ids, weights, discarded);
-	// Custom code depends on the view: the cache does not hold it.
-	for (int slot = 0; slot < 4; slot++) { if (weights[slot] > 0.0 && strata_material_has_hook(ids[slot])) { from_cache = false; } }
 	if (!from_cache) {
-	color = vec3(0.0); orm = vec3(0.0);
-	mat3 frames[3];
-	for (int axis = 0; axis < 3; axis++) { frames[axis] = terrain_triplanar_frame(axis, projection_normal); }
-	// Cache the RGBA ORMH projections before weighting the other families. Each
-	// material's axis weights are shared by all families and by height competition.
-	// Exactly zero axis weights are skipped; no threshold is applied.
-	vec4 packed_samples[4]; vec3 slot_axis_weights[4]; vec4 heights = vec4(0.5); vec4 contrasts = vec4(0.0); vec4 biases = vec4(0.0);
-	// Corner weights of the bombed ORMH reads (terrain_bombed()), per slot and axis, for the colour
-	// and normal reads of the second pass.
-	vec3 cell_weights[12];
-	for (int i = 0; i < 12; i++) { cell_weights[i] = vec3(0.0); }
-	for (int slot = 0; slot < 4; slot++) {
-		packed_samples[slot] = vec4(0.0); slot_axis_weights[slot] = vec3(0.0);
-		if (weights[slot] > 0.0) {
-			int id = ids[slot]; float scale = uv_scales[id];
-			vec3 axis_weights = terrain_projection_weights(projection_normal, triplanar_sharpnesses[id], projection_modes[id]);
-			slot_axis_weights[slot] = axis_weights;
-			for (int axis = 0; axis < 3; axis++) {
-				float axis_weight = axis_weights[axis];
-				if (axis_weight > 0.0) {
-					float axis_scale = scale;
-					int tid = terrain_axis_texture(id, axis, projection_normal, axis_scale);
-					vec2 uv = terrain_triplanar_uv(frames[axis], base_point) * axis_scale;
-					vec2 dx = terrain_triplanar_uv(frames[axis], point_dx) * axis_scale; vec2 dy = terrain_triplanar_uv(frames[axis], point_dy) * axis_scale;
-					vec4 projected;
-					if (terrain_bombed(id)) {
-						vec3 corner_weights;
-						projected = terrain_bomb_ormh(tid, id, uv, dx, dy, corner_weights);
-						cell_weights[slot * 3 + axis] = corner_weights;
-					} else { projected = terrain_ormh_grad(tid, uv, dx, dy); }
-					if (far_mix > 0.0) { projected = mix(projected, terrain_ormh_grad(tid, uv * far_uv_factor, dx * far_uv_factor, dy * far_uv_factor), far_mix); }
-					packed_samples[slot] += projected * axis_weight;
-				}
-			}
-			heights[slot] = packed_samples[slot].a;
-			contrasts[slot] = height_blend_contrasts[id]; biases[slot] = height_blend_biases[id];
-		}
+		// Translation/yaw with unit scale: the transposed basis is the inverse.
+		vec3 surface_view = normalize(transpose(mat3(MODEL_MATRIX)) * (mat3(INV_VIEW_MATRIX) * VIEW));
+		terrain_surface_evaluate(surface_position, base_point, point_dx, point_dy, projection_normal, geometric_normal, far_mix,
+			surface_view, (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz, SCREEN_UV, color, orm, final_normal, emission, discarded);
 	}
-	weights = terrain_height_blend_weights(weights, heights, contrasts, biases);
-	vec3 hooked_normal = vec3(0.0);
-	StrataContext context;
-	context.position = base_point;
-	context.world_position = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	// Translation/yaw with unit scale: the transposed basis is the inverse.
-	context.view = normalize(transpose(mat3(MODEL_MATRIX)) * (mat3(INV_VIEW_MATRIX) * VIEW));
-	context.geometric_normal = geometric_normal;
-	context.screen_uv = SCREEN_UV;
-	// Tangent-space detail is accumulated per projection axis across materials;
-	// reorientation is linear in it, so each axis is reoriented once below.
-	vec3 axis_details[3];
-	for (int axis = 0; axis < 3; axis++) { axis_details[axis] = vec3(0.0); }
-	for (int slot = 0; slot < 4; slot++) {
-		if (weights[slot] > 0.0) {
-			int id = ids[slot]; float scale = uv_scales[id];
-			vec3 axis_weights = slot_axis_weights[slot];
-			bool hooked = strata_material_has_hook(id);
-			vec3 slot_color = vec3(0.0); vec3 slot_normal = vec3(0.0);
-			for (int axis = 0; axis < 3; axis++) {
-				float axis_weight = axis_weights[axis];
-				if (axis_weight > 0.0) {
-					float axis_scale = scale;
-					int tid = terrain_axis_texture(id, axis, projection_normal, axis_scale);
-					vec2 uv = terrain_triplanar_uv(frames[axis], base_point) * axis_scale;
-					vec2 dx = terrain_triplanar_uv(frames[axis], point_dx) * axis_scale; vec2 dy = terrain_triplanar_uv(frames[axis], point_dy) * axis_scale;
-					vec3 sampled_color; vec2 near_rg;
-					if (terrain_bombed(id)) {
-						vec3 corner_weights = cell_weights[slot * 3 + axis];
-						sampled_color = terrain_bomb_color(tid, id, uv, dx, dy, corner_weights);
-						near_rg = terrain_bomb_normal_rg(tid, id, uv, dx, dy, corner_weights);
-					} else {
-						sampled_color = terrain_color_grad(tid, uv, dx, dy).rgb;
-						near_rg = terrain_normal_grad(tid, uv, dx, dy).rg * 2.0 - 1.0;
-					}
-					vec3 near_normal = vec3(near_rg, sqrt(max(0.0, 1.0 - dot(near_rg, near_rg))));
-					if (far_mix > 0.0) {
-						sampled_color = mix(sampled_color, terrain_color_grad(tid, uv * far_uv_factor, dx * far_uv_factor, dy * far_uv_factor).rgb, far_mix);
-						vec2 far_rg = terrain_normal_grad(tid, uv * far_uv_factor, dx * far_uv_factor, dy * far_uv_factor).rg * 2.0 - 1.0;
-						vec3 far_normal = vec3(far_rg, sqrt(max(0.0, 1.0 - dot(far_rg, far_rg))));
-						near_normal = mix(near_normal, far_normal, far_mix);
-					}
-					// Reorientation is linear in detail, so this material's own sum
-					// equals its share of the per-axis accumulation below.
-					if (hooked) {
-						slot_color += sampled_color * axis_weight;
-						slot_normal += terrain_reoriented_normal(frames[axis], geometric_normal, near_normal * axis_weight);
-						continue;
-					}
-					color += sampled_color * (weights[slot] * axis_weight);
-					axis_details[axis] += near_normal * (weights[slot] * axis_weight);
-				}
-			}
-			vec3 sampled_orm = packed_samples[slot].rgb;
-			sampled_orm.g = clamp(sampled_orm.g * material_roughness_scales[id] + material_roughness_biases[id], 0.0, 1.0);
-			if (hooked) {
-				float normal_length = length(slot_normal);
-				StrataSurface surface = StrataSurface(slot_color, normal_length > 0.00000001 ? slot_normal / normal_length : geometric_normal, sampled_orm.g, sampled_orm.b, sampled_orm.r, vec3(0.0));
-				context.uv = base_point.xz * scale; context.axis_weights = axis_weights;
-				context.weight = weights[slot]; context.height = packed_samples[slot].a; context.id = id;
-				strata_material_hook(id, surface, context);
-				float written_length = length(surface.normal);
-				// An unchanged normal restores this material's exact contribution.
-				vec3 written_normal = written_length > 0.00000001 ? surface.normal / written_length : geometric_normal;
-				color += surface.albedo * weights[slot];
-				hooked_normal += written_normal * (max(normal_length, 0.00000001) * weights[slot]);
-				sampled_orm = vec3(surface.ao, surface.roughness, surface.metallic);
-				emission += surface.emission * weights[slot];
-			}
-			orm += sampled_orm * weights[slot];
-		}
-	}
-	// An unassigned authoring stage has no repeating source or displacement.
-	// Show a neutral surface while retaining the normal terrain lighting.
-	if (dot(weights, vec4(1.0)) <= 0.0) {
-		color = vec3(0.45); orm = vec3(1.0, 0.94, 0.0);
-	}
-	// Keep lighting smooth independently of canonical triangle height sampling.
-	// Each projection's detail is reoriented onto this lighting normal, so a flat
-	// normal map reproduces it exactly for every sharpness and crease setting.
-	final_normal = vec3(0.0);
-	for (int axis = 0; axis < 3; axis++) { final_normal += terrain_reoriented_normal(frames[axis], geometric_normal, axis_details[axis]); }
-	final_normal += hooked_normal;
-	float final_length_squared = dot(final_normal, final_normal);
-	final_normal = final_length_squared > 0.00000001 ? final_normal * inversesqrt(final_length_squared) : geometric_normal;
-	}
-#else
-	if (!from_cache) { terrain_surface_evaluate(surface_position, base_point, point_dx, point_dy, projection_normal, geometric_normal, far_mix, color, orm, final_normal, discarded); }
-#endif
-	if (from_cache) { color = cache_color; orm = cache_orm; final_normal = cache_normal; }
+	// The cache holds no occlusion and no metallic.
+	if (from_cache) { color = cache_color; orm = vec3(1.0, cache_roughness, 0.0); final_normal = cache_normal; }
 	ALBEDO = color;
 	// RGBAH is linear terrain-scale data, separate from repeating source UVs.
 	// AO affects indirect occlusion only; it is not baked into albedo here.
-	// The cache's colour and AO already include the macro map.
-	vec4 terrain_macro = from_cache ? vec4(1.0) : terrain_macro_sample(surface_position);
-	ALBEDO *= mix(vec3(1.0), terrain_macro.rgb, terrain_tint_strength);
-	float writer_cover = 0.0;
-	vec4 writer_albedo = vec4(0.0);
+	// The cache's colour already includes the macro tint; its occlusion is applied here.
+	vec4 terrain_macro = terrain_macro_sample(surface_position);
+	if (!from_cache) { ALBEDO *= mix(vec3(1.0), terrain_macro.rgb, terrain_tint_strength); }
 #ifdef STRATA_SURFACE_CACHE
-	// The cache's surface already has its writers composited.
-	if (!from_cache) {
-		vec4 writer_normal;
-		writer_cover = vt_writers(surface_position, max(length(point_dx), length(point_dy)), writer_albedo, writer_normal);
-		if (writer_cover > 0.0) {
-			ALBEDO = mix(ALBEDO, surface_cache_srgb_to_linear(writer_albedo.rgb), writer_cover);
-			final_normal = normalize(mix(final_normal, surface_cache_octahedral_decode(writer_normal.rg), writer_cover));
-			orm.g = mix(orm.g, writer_normal.b, writer_cover);
-			orm.b = mix(orm.b, writer_normal.a, writer_cover);
-		}
-	}
 	// Column walls have no texels of their own: they show their column's, darkened.
 	ALBEDO *= mix(1.0, parallax_wall_shade, parallax_info.y);
 #endif
@@ -903,8 +745,6 @@ void fragment() {
 	strata_specular = SPECULAR;
 #endif
 	AO = clamp(orm.r, 0.0, 1.0) * mix(1.0, terrain_macro.a, terrain_ao_strength);
-	// The cache's AO already includes the macro AO.
-	AO = mix(AO, writer_albedo.a, writer_cover);
 	if (ao_overlay_enabled) {
 		float overlay = terrain_ao_overlay(base_point, point_dx, point_dy, length(VERTEX), MODEL_MATRIX);
 		AO *= mix(1.0, overlay, ao_overlay_ao_strength);
@@ -923,7 +763,6 @@ void fragment() {
 	if (surface_cache_debug_view == 1) { ALBEDO = mix(ALBEDO, from_cache ? vec3(0.1, 0.9, 0.2) : vec3(0.9, 0.15, 0.1), 0.5); }
 	else if (surface_cache_debug_view > 1) { ALBEDO = surface_cache_debug_color(surface_position, point_dx.xz, point_dy.xz, ALBEDO); }
 #endif
-	if (debug_surface_writers) { ALBEDO = mix(ALBEDO, vec3(0.0, 0.9, 1.0), writer_cover); }
 	if (debug_lod) { ALBEDO = mix(ALBEDO, vec3(fract(patch_level * 0.37), fract(patch_level * 0.61 + 0.3), fract(patch_level * 0.19 + 0.6)), 0.65); }
 	if (debug_discarded) { ALBEDO = mix(vec3(0.05, 0.15, 0.05), vec3(1.0, 0.0, 0.25), clamp(discarded * 2.0, 0.0, 1.0)); }
 	if (show_channel_preview) {

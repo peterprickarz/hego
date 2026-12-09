@@ -77,10 +77,10 @@ func parameters() -> Dictionary:
 		if cell_bombing == value: return
 		cell_bombing = value
 		emit_changed()
-## With surface cache shading, bombing is baked into the cache and pixels the terrain shades
-## itself (pages not resident yet, steeper than surface_cache_shading_max_slope, custom
-## fragment code) show plain tiling. On: those pixels are bombed too, at about three times the
-## texture reads. Without cache shading every pixel is bombed.
+## With surface cache shading, bombing is baked into the cache and the few pixels the terrain
+## shades itself (before the coarsest pages are filled) show plain
+## tiling. On: those pixels are bombed too, at about three times the texture reads. Without
+## cache shading every pixel is bombed.
 @export var cell_bombing_outside_cache := false:
 	set(value):
 		if cell_bombing_outside_cache == value: return
@@ -208,23 +208,17 @@ func parameters() -> Dictionary:
 		if surface_cache_displacement == value: return
 		surface_cache_displacement = value
 		emit_changed()
-## The terrain shades flat and gentle ground from the cache's resolved surface (colour, normal,
-## roughness, metallic, AO, writers) instead of evaluating its materials, at the mip matching
-## the pixel footprint, filtered by surface_cache_filter. Ground steeper than
-## surface_cache_shading_max_slope (where the top-down cells stretch), materials with
-## custom_fragment_code (view-dependent) and pixels whose pages are not resident yet keep direct
-## shading.
+## The terrain shades from the cache's resolved surface (colour, normal, roughness, surface
+## writers) instead of evaluating its materials, on every slope, at the mip matching the pixel
+## footprint, filtered by surface_cache_filter. The cells are laid out from above, so they
+## stretch on steep ground: cover cliffs with meshes. While a pixel's page is not resident, the
+## finest resident coarser one stands in. A material's custom_fragment_code is evaluated into
+## the cache, without a camera (see StrataMaterial.custom_fragment_code). Off: the terrain
+## evaluates its materials per pixel and shows no surface writers (for comparison).
 @export var surface_cache_shading := false:
 	set(value):
 		if surface_cache_shading == value: return
 		surface_cache_shading = value
-		emit_changed()
-## Steepest ground, in degrees, that is shaded from the cache.
-@export_range(0.0, 90.0, 0.5) var surface_cache_shading_max_slope := 45.0:
-	set(value):
-		if not is_finite(value) or value < 0.0 or value > 90.0: return
-		if surface_cache_shading_max_slope == value: return
-		surface_cache_shading_max_slope = value
 		emit_changed()
 ## Added to the cache mip a pixel footprint selects (negative: finer), for shading, for the
 ## pages the screen requests and for other shaders reading the ground. The GPU picks material
@@ -277,7 +271,8 @@ func parameters() -> Dictionary:
 		if value not in [64, 128, 256] or surface_cache_page_size == value: return
 		surface_cache_page_size = value
 		emit_changed()
-## Pages the pool holds (about 0.25 MB each at 128 cells, 1 MB at 256): those on screen plus a reserve that
+## Pages the pool holds (about 0.04 MB each at 128 cells, 0.14 MB at 256; four times that
+## without surface_cache_compression): those on screen plus a reserve that
 ## saves evaluating them again. When the screen requests more than fit, the cache reads coarser
 ## mips until they do (stats.surface_cache.pressure_bias, a softer surface): a 4K view at lod
 ## bias 0 requests about 1,500 to 2,500 pages, a 1440p view about a third of that.
@@ -285,6 +280,51 @@ func parameters() -> Dictionary:
 	set(value):
 		if value < 64 or value > 8192 or surface_cache_pool_pages == value: return
 		surface_cache_pool_pages = value
+		emit_changed()
+## Pages of the height cache: base height and material relief sit in a pool of their own, which
+## follows the surface pages on screen. Within the parallax (or displacement) radius it holds
+## each page's heights at the pixel footprint, though no finer than surface_cache_height_min_mip;
+## beyond it only coarse pages, enough for the base height. About 0.1 MB a page at 128 cells,
+## 0.3 MB at 256.
+@export_range(64, 2048, 1) var surface_cache_height_pool_pages := 256:
+	set(value):
+		if value < 64 or value > 2048 or surface_cache_height_pool_pages == value: return
+		surface_cache_height_pool_pages = value
+		emit_changed()
+## Finest mip of the height cache: its cells are 2^mip surface cells wide, so 2 keeps heights
+## and relief at a quarter of surface_cache_texels_per_metre (64 a metre at 256) and a
+## sixteenth of the memory per square metre. The parallax ray reads nothing finer
+## (parallax_min_level below this has no effect).
+@export_range(0, 4, 1) var surface_cache_height_min_mip := 2:
+	set(value):
+		if value < 0 or value > 4 or surface_cache_height_min_mip == value: return
+		surface_cache_height_min_mip = value
+		emit_changed()
+## Stores the cache's albedo, roughness and normal block compressed (BC3 and BC5, a byte per
+## cell each instead of four), encoded on the GPU as pages are filled. Off keeps them
+## uncompressed, for comparing; a device without the formats does so by itself
+## (stats.surface_cache.compressed).
+@export var surface_cache_compression := true:
+	set(value):
+		if surface_cache_compression == value: return
+		surface_cache_compression = value
+		emit_changed()
+## Loads the cache's coarse mips from baked pages on disk instead of filling them
+## (StrataSurfaceCacheBaker writes the file): the far terrain then costs no page fill and no
+## writer tile. Only with runtime data and block compression, and only while the file matches
+## the cache and the terrain (stats.surface_cache.baked_status says whether, and why not).
+## Baked pages are static: bake again after the terrain, its materials or their textures, or
+## the surface writers change.
+@export var surface_cache_baked_pages := true:
+	set(value):
+		if surface_cache_baked_pages == value: return
+		surface_cache_baked_pages = value
+		emit_changed()
+## The baked pages file. Empty: surface_cache_pages.bin beside the runtime data resource.
+@export_file("*.bin") var surface_cache_baked_path := "":
+	set(value):
+		if surface_cache_baked_path == value: return
+		surface_cache_baked_path = value
 		emit_changed()
 ## Pages evaluated per frame at most (pages a surface writer touches come on top, as their
 ## writer tiles are drawn).

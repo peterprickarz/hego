@@ -118,12 +118,6 @@ extends Node3D
 	set(value):
 		debug_discarded = value
 		_update_material_settings()
-## Tints surface writers cyan where a pixel the terrain shades itself takes them from the surface
-## cache, in proportion to their coverage.
-@export var debug_surface_writers := false:
-	set(value):
-		debug_surface_writers = value
-		_update_material_settings()
 @export var wireframe := false:
 	set(value):
 		wireframe = value
@@ -133,6 +127,7 @@ extends Node3D
 const SURFACE_SHADER_PATH := "res://addons/strata/shaders/terrain_surface.gdshader"
 ## Preloaded so the renderer does not depend on the global class cache listing StrataSurfaceCache.
 const _SurfaceCache := preload("res://addons/strata/strata_surface_cache.gd")
+const _SurfaceCachePages := preload("res://addons/strata/strata_surface_cache_pages.gd")
 const _VirtualTextureFeedback := preload("res://addons/strata/strata_virtual_texture_feedback.gd")
 const _WriterPass := preload("res://addons/strata/strata_surface_writer_pass.gd")
 ## Terrain material uniforms copied into StrataSurfaceWriter materials that use the terrain
@@ -178,6 +173,9 @@ var pixel_sampling := false
 var _active_crease_variant := false
 ## StrataSurfaceCache while StrataRenderSettings.surface_cache_enabled (Forward+/Mobile only).
 var _surface_cache: _SurfaceCache
+## Base height and relief: a second cache over the same page layout (see _update_surface_cache()).
+var _height_cache: _SurfaceCache
+var _height_writer_pass: Node
 var _surface_cache_variant := false
 ## Per-slot state and age for the surface cache debug views (surface_cache_debug_view).
 var _cache_debug_texture: ImageTexture
@@ -199,6 +197,9 @@ var _hook_key_pending := ""
 var _hook_spec_applied: Array = []
 var _hook_key_applied := ""
 var _hook_spec_bound: Array = []
+## The bound custom fragment code as GLSL for the surface cache fill, and its parameter values.
+var _cache_hooks := ""
+var _cache_hook_parameters := PackedFloat32Array()
 var _hook_rebuild_serial := 0
 # StrataRenderSettings.custom_light_include code that shaders are generated from ("" for
 # none), whether or not it compiled. It follows the include at configuration and, in the
@@ -230,6 +231,15 @@ var _far_arrays: Dictionary = {}
 ## Runtime data configure_runtime bound and the bake revision shown (see is_runtime_current).
 var _runtime_data: StrataRuntimeData
 var _runtime_revision := -1
+## Baked pages of the surface cache's coarse mips
+## (StrataRenderSettings.surface_cache_baked_pages) and the path they were looked for at.
+var _baked_pages: _SurfaceCachePages
+var _baked_path := "?"
+## Set while StrataSurfaceCacheBaker bakes: the cache then fills every page itself.
+var surface_cache_baking := false:
+	set(value):
+		surface_cache_baking = value
+		_baked_path = "?"
 var _coarse_textures: Dictionary = {}
 var _coarse_images: Dictionary = {}
 var _coarse_extrema: Dictionary = {}
@@ -656,13 +666,22 @@ func _surface_cache_displacement_wanted() -> bool:
 func _surface_cache_relief_level() -> int:
 	if _surface_cache == null: return -1
 	var level := roundi(log(maxf(displacement_vertex_spacing, 0.0001) / _surface_cache.texel) / log(2.0))
-	return clampi(level, 0, _surface_cache.top_mip)
+	# The height cache holds nothing finer than its min mip: finer vertices interpolate.
+	var lowest := mini(_height_cache.min_mip, _surface_cache.top_mip) if _height_cache != null else 0
+	return clampi(level, lowest, _surface_cache.top_mip)
 
 ## Re-evaluates terrain-local [param rect] (everything when empty) in the surface cache.
 func _on_writers_changed(local_rect: Rect2) -> void:
 	if _surface_cache != null: _surface_cache.invalidate_writers(local_rect)
+	if _height_cache != null: _height_cache.invalidate_writers(local_rect)
 
 func _ensure_writer_pass() -> void:
+	# The height cache draws its own writer tiles (a pass serves one cache); writer changes
+	# reach both caches through the first pass's signal.
+	if _height_writer_pass == null or not is_instance_valid(_height_writer_pass):
+		_height_writer_pass = _WriterPass.new()
+		_height_writer_pass.name = "StrataHeightWriterPass"
+		add_child(_height_writer_pass, false, Node.INTERNAL_MODE_BACK)
 	if _writer_pass != null and is_instance_valid(_writer_pass): return
 	_writer_pass = _WriterPass.new()
 	_writer_pass.name = "StrataSurfaceWriterPass"
@@ -673,6 +692,9 @@ func _ensure_writer_pass() -> void:
 	_bind_writer_materials()
 
 func _release_writer_pass() -> void:
+	if _height_writer_pass != null:
+		if is_instance_valid(_height_writer_pass): _height_writer_pass.queue_free()
+		_height_writer_pass = null
 	if _writer_pass == null: return
 	if is_instance_valid(_writer_pass):
 		var registry: StrataSurfaceWriterRegistry = _writer_pass.registry
@@ -715,10 +737,14 @@ func _invalidate_surface_cache(rect := Rect2()) -> void:
 	if _surface_cache == null: return
 	_surface_cache.invalidate(rect)
 	_surface_cache.mark_material_dirty()
+	if _height_cache != null:
+		_height_cache.invalidate(rect)
+		_height_cache.mark_material_dirty()
 
 ## The terrain material's uniforms changed: the cache re-reads them on its next update.
 func _mark_cache_material_dirty() -> void:
 	if _surface_cache != null: _surface_cache.mark_material_dirty()
+	if _height_cache != null: _height_cache.mark_material_dirty()
 
 ## The WorldEnvironment of a camera's world: Godot keeps them in a group per scenario.
 func _world_environment(camera: Camera3D) -> WorldEnvironment:
@@ -825,24 +851,44 @@ func _update_surface_cache(local_camera: Vector3) -> void:
 	if _surface_cache == null:
 		_surface_cache = _SurfaceCache.new()
 		_surface_cache.mark_material_dirty()
-	_surface_cache.page_fills_per_frame = render_settings.surface_cache_page_fills_per_frame
-	_surface_cache.refresh_pages_per_frame = render_settings.surface_cache_refresh_pages_per_frame
-	_surface_cache.refresh_continuous = Engine.is_editor_hint()
-	_surface_cache.publish_globals = render_settings.surface_cache_publish_globals
-	_surface_cache.filter_relief = render_settings.parallax_mode == 3
-	var configured := _surface_cache.configure(_render_bounds, render_settings.surface_cache_texels_per_metre, render_settings.surface_cache_page_size, render_settings.surface_cache_pool_pages)
+	if _height_cache == null:
+		_height_cache = _SurfaceCache.new()
+		_height_cache.content = _SurfaceCache.Content.HEIGHTS
+		_height_cache.mark_material_dirty()
+	_height_cache.min_mip = render_settings.surface_cache_height_min_mip
+	for cache: _SurfaceCache in [_surface_cache, _height_cache]:
+		cache.page_fills_per_frame = render_settings.surface_cache_page_fills_per_frame
+		cache.refresh_pages_per_frame = render_settings.surface_cache_refresh_pages_per_frame
+		cache.refresh_continuous = Engine.is_editor_hint()
+		cache.publish_globals = render_settings.surface_cache_publish_globals
+	_height_cache.filter_relief = render_settings.parallax_mode == 3
+	_surface_cache.set_material_hooks(_cache_hooks, _cache_hook_parameters)
+	var configured := _surface_cache.configure(_render_bounds, render_settings.surface_cache_texels_per_metre, render_settings.surface_cache_page_size, render_settings.surface_cache_pool_pages, render_settings.surface_cache_compression)
+	# The same layout: a page key names the same ground in both caches.
+	configured = _height_cache.configure(_render_bounds, render_settings.surface_cache_texels_per_metre, render_settings.surface_cache_page_size, render_settings.surface_cache_height_pool_pages, false) and configured
 	_surface_cache.set_height_range(_height_min, _height_max)
+	_height_cache.set_height_range(_height_min, _height_max)
+	var baked_path := surface_cache_baked_path() if render_settings.surface_cache_baked_pages and not surface_cache_baking else ""
+	if baked_path != _baked_path:
+		_baked_path = baked_path
+		_baked_pages = (_SurfaceCachePages.open(baked_path) as _SurfaceCachePages) if not baked_path.is_empty() else null
+	_surface_cache.baked_pages = _baked_pages
+	_surface_cache.content_revision = str(_runtime_revision)
 	_stats.surface_cache = _surface_cache.stats
+	_stats.surface_cache_heights = _height_cache.stats
 	if not configured:
 		# The page table would be too large (stats.surface_cache.status says so): no cache.
 		_release_feedback()
 		_surface_cache.unpublish()
+		_height_cache.unpublish()
 		if _shader_material.get_shader_parameter("vt_params") != Vector4.ZERO: _shader_material.set_shader_parameter("vt_params", Vector4.ZERO)
 		return
 	_ensure_writer_pass()
 	_writer_pass.terrain_transform = _source.global_transform
 	_writer_pass.texel = _surface_cache.texel
 	_writer_pass.measure = _surface_cache.measure_gpu
+	_height_writer_pass.terrain_transform = _source.global_transform
+	_height_writer_pass.texel = _height_cache.texel
 	if render_settings.surface_cache_feedback: _sync_feedback()
 	else: _release_feedback()
 	var filter: int = render_settings.surface_cache_filter if render_settings.surface_cache_shading else 0
@@ -853,21 +899,34 @@ func _update_surface_cache(local_camera: Vector3) -> void:
 	if _surface_cache.feedback_active:
 		var layout := _surface_cache.lookup_layout()
 		_vt_feedback.set_lookup(_source.global_transform.affine_inverse(), _surface_cache.texel, _surface_cache.page_size, _surface_cache.top_mip, lod_bias, anisotropy, Vector2i(layout.x, layout.y), layout.z, _render_bounds)
-		_vt_feedback.set_ground(_surface_cache.page_table_texture, _surface_cache.height_texture, layout.w, _SurfaceCache.BORDER, _surface_cache.height_decode())
+		_vt_feedback.set_ground(_height_cache.page_table_texture, _height_cache.height_texture, _height_cache.lookup_layout().w, _SurfaceCache.BORDER, _height_cache.height_decode(), _height_cache.table_first_mip())
 		_surface_cache.feedback_keys = _vt_feedback.take_requests()
 		_stats.surface_cache_feedback = _vt_feedback.get_stats()
 	# Other shaders read the displaced ground, whether or not the terrain takes its relief here.
 	var vertex_displacement := displacement_enabled and displacement_refinement_radius > 0.0
-	_surface_cache.relief_mip = _surface_cache_relief_level() if vertex_displacement else -1
-	_surface_cache.relief_radius = displacement_refinement_radius * 1.25 + 4.0 if vertex_displacement else 0.0
+	for cache: _SurfaceCache in [_surface_cache, _height_cache]:
+		cache.relief_mip = _surface_cache_relief_level() if vertex_displacement else -1
+		cache.relief_radius = displacement_refinement_radius * 1.25 + 4.0 if vertex_displacement else 0.0
 	_surface_cache.bilinear_readers = filter != 0
 	var creases := smooth_shading and crease_angle_degrees < 180.0
 	_surface_cache.update(_shader_material, _variant_defines(creases, pixel_sampling), local_camera, _writer_pass)
 	_surface_cache.publish(_source.global_transform, local_camera, displacement_refinement_radius if vertex_displacement else 0.0, displacement_strength, render_settings.terrain_specular)
+	# Heights for the surface pages the screen asked for: at the pixel footprint where the
+	# parallax ray or the displaced mesh reads relief, coarse beyond (cells no finer than half
+	# the terrain's height lattice, which is all the base height holds).
+	_height_cache.feedback_active = _surface_cache.feedback_active
+	if _height_cache.feedback_active:
+		var near_radius := render_settings.parallax_radius if render_settings.parallax_mode != 0 else 0.0
+		if vertex_displacement: near_radius = maxf(near_radius, _height_cache.relief_radius)
+		var lattice := float(_region_spec.get("spacing", 1.0)) if _region_spec is Dictionary else 1.0
+		var far_mip := clampi(floori(log(maxf(lattice * 0.5, _height_cache.texel) / _height_cache.texel) / log(2.0)), 0, _height_cache.top_mip)
+		_height_cache.set_requests(_height_cache.pages_covering(_surface_cache.requested_pages, local_camera, near_radius, far_mip))
+	_height_cache.update(_shader_material, _variant_defines(creases, pixel_sampling), local_camera, _height_writer_pass)
+	_height_cache.publish(_source.global_transform, local_camera, 0.0, displacement_strength, render_settings.terrain_specular)
 	if _surface_cache_variant:
 		var relief_mip := _surface_cache.relief_mip if render_settings.surface_cache_displacement else -1
 		# Set on change only: a texture parameter rebuilds the material's uniform set.
-		for pair: Array in [["vt_page_table", _surface_cache.page_table_texture], ["vt_albedo", _surface_cache.albedo_texture], ["vt_albedo_linear", _surface_cache.albedo_texture], ["vt_albedo_anisotropic", _surface_cache.albedo_texture], ["vt_normal", _surface_cache.normal_texture], ["vt_normal_linear", _surface_cache.normal_texture], ["vt_normal_anisotropic", _surface_cache.normal_texture], ["vt_height", _surface_cache.height_texture], ["vt_height_linear", _surface_cache.height_texture], ["vt_cover", _surface_cache.cover_texture], ["vt_params", _surface_cache.lookup_params()], ["vt_layout", _surface_cache.lookup_layout()], ["vt_relief_mip", relief_mip], ["surface_cache_filter", filter], ["surface_cache_anisotropy", maxf(anisotropy, 1.0)], ["surface_cache_lod_bias", lod_bias]]:
+		for pair: Array in [["vt_page_table", _surface_cache.page_table_texture], ["vt_albedo", _surface_cache.albedo_texture], ["vt_albedo_linear", _surface_cache.albedo_texture], ["vt_albedo_anisotropic", _surface_cache.albedo_texture], ["vt_normal", _surface_cache.normal_texture], ["vt_normal_linear", _surface_cache.normal_texture], ["vt_normal_anisotropic", _surface_cache.normal_texture], ["vt_height", _height_cache.height_texture], ["vt_height_linear", _height_cache.height_texture], ["vt_height_table", _height_cache.page_table_texture], ["vt_height_layout", Vector4i(_height_cache.lookup_layout().w, _height_cache.table_first_mip(), 0, 0)], ["vt_params", _surface_cache.lookup_params()], ["vt_layout", _surface_cache.lookup_layout()], ["vt_relief_mip", relief_mip], ["surface_cache_filter", filter], ["surface_cache_anisotropy", maxf(anisotropy, 1.0)], ["surface_cache_lod_bias", lod_bias]]:
 			if _shader_material.get_shader_parameter(pair[0]) != pair[1]:
 				_shader_material.set_shader_parameter(pair[0], pair[1])
 		_update_cache_debug_view()
@@ -903,17 +962,37 @@ func _release_surface_cache() -> void:
 	if _shader_material != null:
 		for param: String in ["vt_page_table", "vt_albedo", "vt_albedo_linear", "vt_albedo_anisotropic",
 				"vt_normal", "vt_normal_linear", "vt_normal_anisotropic",
-				"vt_height", "vt_height_linear", "vt_cover"]:
+				"vt_height", "vt_height_linear", "vt_height_table"]:
 			_shader_material.set_shader_parameter(param, null)
 		_shader_material.set_shader_parameter("vt_params", Vector4.ZERO)
 	_surface_cache.release()
 	_surface_cache = null
+	if _height_cache != null:
+		_height_cache.release()
+		_height_cache = null
 	_stats.erase("surface_cache")
+	_stats.erase("surface_cache_heights")
 	_cache_debug_texture = null
+
+## Where the baked pages of the surface cache's coarse mips are read from
+## (StrataRenderSettings.surface_cache_baked_path, or surface_cache_pages.bin beside the
+## runtime data). Empty without runtime data.
+func surface_cache_baked_path() -> String:
+	if render_settings != null and not render_settings.surface_cache_baked_path.is_empty(): return render_settings.surface_cache_baked_path
+	if _runtime_data == null or _runtime_data.resource_path.is_empty(): return ""
+	return _runtime_data.resource_path.get_base_dir().path_join("surface_cache_pages.bin")
+
+## Opens the baked pages file again (after it was written).
+func reload_surface_cache_baked_pages() -> void:
+	_baked_path = "?"
 
 ## The surface cache of this renderer, or null while it is disabled.
 func get_surface_cache() -> RefCounted:
 	return _surface_cache
+
+## The cache of base heights and relief that goes with it, or null while it is disabled.
+func get_height_cache() -> RefCounted:
+	return _height_cache
 
 static func _valid_material(material: StrataMaterial) -> bool:
 	return material != null and is_finite(material.uv_scale) and material.uv_scale > 0.0 and is_finite(material.triplanar_sharpness) and material.triplanar_sharpness >= 1.0 and material.triplanar_sharpness <= 64.0 and is_finite(material.displacement_strength) and material.displacement_strength >= 0.0 and is_finite(material.height_blend_contrast) and material.height_blend_contrast >= 0.0 and material.height_blend_contrast <= 16.0 and is_finite(material.height_blend_bias) and material.height_blend_bias >= -0.5 and material.height_blend_bias <= 0.5
@@ -972,7 +1051,7 @@ func _bind_material_pool() -> void:
 		packed.append(source.ormh_texture if source.ormh_texture != null else default_ormh)
 		scales.append(maxf(0.001, source.uv_scale))
 		sharpnesses.append(source.triplanar_sharpness)
-		projections.append(clampi(int(source.projection), 0, 3))
+		projections.append(clampi(int(source.projection), 1, 3))
 		displacements.append(maxf(0.0, source.displacement_strength))
 		contrasts.append(source.height_blend_contrast)
 		biases.append(source.height_blend_bias)
@@ -1200,6 +1279,65 @@ static func _hook_shader_code(entries: Array, creases: bool, pixel := false, cac
 	code = code.substr(0, marker + 1) + "\n".join(block) + code.substr(marker + 1 + _HOOK_MARKER.length())
 	return _with_custom_light("#define STRATA_MATERIAL_HOOKS\n" + _variant_defines(creases, pixel, cache) + code, light)
 
+## The custom fragment code of [param entries] for the surface cache fill (GLSL, see
+## StrataSurfaceCache.set_material_hooks()): one function per material whose parameters read
+## the fill's hook_values[] in the order _cache_hook_values() writes them, and the dispatch.
+static func _cache_hook_code(entries: Array) -> String:
+	if entries.is_empty(): return ""
+	var block := PackedStringArray()
+	var has_cases := ""
+	var call_cases := ""
+	var at := 0
+	for entry: Dictionary in entries:
+		block.append("// custom_fragment_code of material ID %d" % entry.id)
+		block.append("void strata_material_%d(inout StrataSurface s, in StrataContext c) {" % entry.id)
+		for parameter: Dictionary in entry.parameters:
+			var name: String = parameter.name
+			match String(parameter.type):
+				"float": block.append("\tfloat %s = hook_values[%d];" % [name, at]); at += 1
+				"int": block.append("\tint %s = int(hook_values[%d]);" % [name, at]); at += 1
+				"bool": block.append("\tbool %s = hook_values[%d] > 0.5;" % [name, at]); at += 1
+				"vec2": block.append("\tvec2 %s = vec2(hook_values[%d], hook_values[%d]);" % [name, at, at + 1]); at += 2
+				"vec3": block.append("\tvec3 %s = vec3(hook_values[%d], hook_values[%d], hook_values[%d]);" % [name, at, at + 1, at + 2]); at += 3
+				_: block.append("\tvec4 %s = vec4(hook_values[%d], hook_values[%d], hook_values[%d], hook_values[%d]);" % [name, at, at + 1, at + 2, at + 3]); at += 4
+		block.append(entry.code)
+		block.append("}")
+		has_cases += "\t\tcase %d: return true;\n" % entry.id
+		call_cases += "\t\tcase %d: strata_material_%d(s, c); break;\n" % [entry.id, entry.id]
+	if at > _SurfaceCache.HOOK_VALUES:
+		push_warning("Strata: the materials' custom fragment parameters take %d values, more than the %d the surface cache holds; the cache holds the materials without their custom code." % [at, _SurfaceCache.HOOK_VALUES])
+		return ""
+	block.append("bool strata_material_has_hook(int id) {\n\tswitch (id) {\n%s\t}\n\treturn false;\n}" % has_cases)
+	block.append("void strata_material_hook(int id, inout StrataSurface s, in StrataContext c) {\n\tswitch (id) {\n%s\t}\n}" % call_cases)
+	return "\n".join(block)
+
+## The parameter values of [param entries] for _cache_hook_code(), colours in linear space (as
+## the terrain shader's source_color uniforms deliver them).
+func _cache_hook_values(entries: Array) -> PackedFloat32Array:
+	var values := PackedFloat32Array()
+	for entry: Dictionary in entries:
+		var id: int = entry.id
+		var source: Dictionary = _materials[id].custom_fragment_parameters if id < _materials.size() and _materials[id] != null else {}
+		for parameter: Dictionary in entry.parameters:
+			var value: Variant = source.get(parameter.key)
+			if value == null or _hook_parameter_type(value) != parameter.type: value = null
+			match String(parameter.type):
+				"float", "int": values.append(float(value) if value != null else 0.0)
+				"bool": values.append(1.0 if value == true else 0.0)
+				"vec2":
+					var v: Vector2 = value if value != null else Vector2.ZERO
+					values.append_array([v.x, v.y])
+				"vec3":
+					var v: Vector3 = value if value != null else Vector3.ZERO
+					values.append_array([v.x, v.y, v.z])
+				"vec4":
+					var v: Vector4 = value if value != null else Vector4.ZERO
+					values.append_array([v.x, v.y, v.z, v.w])
+				_:
+					var c: Color = (value as Color).srgb_to_linear() if value != null else Color(0, 0, 0, 0)
+					values.append_array([c.r, c.g, c.b, c.a])
+	return values
+
 ## The custom fragment code of the current materials, by material ID. Invalid
 ## parameter entries are reported and left out.
 func _material_hook_spec() -> Array:
@@ -1282,6 +1420,9 @@ func _bind_hook_parameters() -> void:
 			var value: Variant = values.get(parameter.key)
 			if value != null and _hook_parameter_type(value) == parameter.type:
 				_shader_material.set_shader_parameter(parameter.uniform, value)
+	# The surface cache evaluates the same code in its fill.
+	_cache_hooks = _cache_hook_code(_hook_spec_bound)
+	_cache_hook_parameters = _cache_hook_values(_hook_spec_bound) if not _cache_hooks.is_empty() else PackedFloat32Array()
 
 func _update_material_settings() -> void:
 	if _shader_material == null:
@@ -1306,7 +1447,6 @@ func _update_material_settings() -> void:
 	_shader_material.set_shader_parameter("displacement_strength", maxf(displacement_strength, 0.0))
 	_shader_material.set_shader_parameter("debug_lod", debug_lod)
 	_shader_material.set_shader_parameter("debug_discarded", debug_discarded)
-	_shader_material.set_shader_parameter("debug_surface_writers", debug_surface_writers)
 	_update_parallax_settings()
 	_update_cache_shading_settings()
 	_mark_cache_material_dirty()
@@ -1331,9 +1471,7 @@ func _update_parallax_settings() -> void:
 ## Shading from the cache (prototype) reads only fragment shader uniforms.
 func _update_cache_shading_settings() -> void:
 	if _shader_material == null or render_settings == null: return
-	var max_slope: Variant = render_settings.get(&"surface_cache_shading_max_slope")
 	_shader_material.set_shader_parameter("surface_cache_shading", render_settings.get(&"surface_cache_shading") == true)
-	_shader_material.set_shader_parameter("surface_cache_shading_min_normal_y", cos(deg_to_rad(float(max_slope) if max_slope != null else 45.0)))
 	var lod_bias: Variant = render_settings.get(&"surface_cache_shading_lod_bias")
 	_shader_material.set_shader_parameter("surface_cache_bake_lod_bias", float(lod_bias) if lod_bias != null else -1.0)
 	var eye_height: Variant = render_settings.get(&"surface_cache_shading_eye_height")

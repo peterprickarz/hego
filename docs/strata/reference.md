@@ -312,7 +312,7 @@ Runtime API:
 | `StrataTerrain3D.runtime_surface_type(world_position)` | the dominant material's `surface_type` under a point, or empty |
 | `StrataCollision.surface_type_at(world_position)` | the same through the collision body a ray or contact reported |
 | `StrataMaterial.surface_type` | the material's gameplay tag (footsteps, impacts), the analogue of a physical material; rendering ignores it |
-| `StrataMaterial.projection` | `TRIPLANAR` (default), `BIPLANAR`, `SIDES` (X and Z only) or `TOP` (Y only): the axes this material's textures project along |
+| `StrataMaterial.projection` | `BIPLANAR` (default: the two dominant axes at each point), `SIDES` (X and Z only) or `TOP` (Y only): the axes this material's textures project along. A saved `TRIPLANAR` (0) loads as `BIPLANAR` |
 | `StrataNavigation.profile` | the profile this node bakes; default `default`. A profile missing from the data is reported by the bake |
 | `StrataNavigation.navigation_layers` | the layer bits of this node's regions; agents choose a population with them |
 
@@ -427,17 +427,41 @@ page with a border of 4 cells of its neighbours on every side, so filtering and 
 never leave the slot. A page table (one R16 texture with a mip per page mip, one texel per
 page) holds each resident page's slot. It may not exceed 4096 texels per side: a terrain wider
 than 4096 pages of mip 0 needs larger pages or fewer texels per metre, and the cache says so
-in its status and stays off. Memory is 13 bytes per cell, 0.24 MB per slot of a 128-cell page:
-about 275 MB at the defaults, plus the page table (45 MB at 4096 pages per side).
+in its status and stays off.
+
+The surface and its heights are two such caches over the same pages (a page key names the
+same ground in both), each with its pool, atlases and page table:
 
 | Atlas (2D array) | Per cell |
 | --- | --- |
-| albedo, RGBA8 | sRGB albedo after the terrain tint map; A: material AO × macro AO |
-| normal, RGBA8 | octahedral unit normal (terrain-local, around +Y); B: roughness; A: metallic |
-| height, RG16 unorm | at the cell corner: R base height over the terrain's height range (snapped outward to 32 m, so about 1 cm per step over 600 m; 0 in holes), G the raw material relief before `displacement_strength` and the camera fade, over ±8 m |
-| cover, R8 | how much of the cell surface writers replaced (0 none) |
+| albedo, BC3 | sRGB albedo after the terrain tint map; A: roughness |
+| normal, BC5 | terrain-local unit normal, x and z (y is positive) |
+| height, RG16 unorm (height cache) | at the cell corner: R base height over the terrain's height range (snapped outward to 32 m, so about 1 cm per step over 600 m; 0 in holes), G the raw material relief before `displacement_strength` and the camera fade, over ±8 m |
 
-**Block compression (not yet used by the cache).** `StrataBlockEncoder`
+The cache holds no ambient occlusion, metallic or writer coverage: the terrain is a
+dielectric, and its large-scale occlusion comes from the macro map and the AO overlay at
+shading time. The surface takes 2 bytes per cell, about 37 KB per slot of a 128-cell page
+(136² cells), plus 3 MB of scratch layers for the encoder; the height cache 4 bytes per cell.
+
+**Compression** (`surface_cache_compression`, default on). A page is filled into uncompressed
+scratch layers; a compute shader then encodes each 4 × 4 cells into a BC3 and a BC5 block, and
+`texture_copy()` moves the blocks into the compressed atlases. This adds about 5 % to the GPU
+time of a page fill. Off, or on a device without the formats or the copy
+(`stats.surface_cache.compressed`), the atlases are RGBA8 and RG16 and the fill writes them
+directly: 8 bytes per cell. Godot samples these atlases without sRGB decoding, so readers
+decode the albedo themselves. The normal is never RG8: Godot shows a two-channel 8-bit
+RenderingDevice texture to shaders as luminance and alpha.
+
+**Heights** (`surface_cache_height_pool_pages`, default 256; `surface_cache_height_min_mip`,
+default 2). The height cache follows the surface pages the screen asks for. Within the parallax
+radius (or the displacement radius) it holds the page of the same mip, though no finer than
+its minimum mip: at 2, heights and relief have a quarter of the surface's cells per metre
+each way and a sixteenth of its cells. Beyond that radius it holds the base height only as
+fine as the terrain's height lattice (cells of half its spacing), which is all that readers of
+the ground height (contact blends, the feedback pass's on-terrain test) need. Its page table
+starts at the minimum mip.
+
+**Block encoder (not used by the cache).** `StrataBlockEncoder`
 (`strata_block_encoder.gd`) compresses regions of an RGBA8 texture array on the GPU into a
 BC7 or BC5 texture array. A compute pass writes one 16-byte block per thread into an RGBA32UI
 scratch texture, and `texture_copy()` moves the blocks into the target. Vulkan allows that copy
@@ -471,12 +495,12 @@ offline BC5. Call `free_resources()` on the render thread before the RenderingDe
   none). In the editor each 3D viewport camera gets a compositor of its own with the scene's
   effects and the feedback, so nothing is written into the scene. With feedback off the pages
   around the camera are requested at every mip, whatever the view.
-- The displaced mesh: the pages of the mip matching `displacement_vertex_spacing` around the
-  camera, since vertices cannot wait for the screen.
+- The displaced mesh: the height pages of the mip matching `displacement_vertex_spacing`
+  around the camera, since vertices cannot wait for the screen.
 - The coarsest mips, which stay resident while they hold at most 64 pages together. Every
   lookup ends there at the latest.
 
-At most `surface_cache_page_fills_per_frame` pages (default 32) are evaluated per frame,
+At most `surface_cache_page_fills_per_frame` pages (default 8) are evaluated per frame,
 coarse mips first. A full pool evicts the pages requested longest ago, never those requested
 within one feedback cycle (the 64 frames in which the sampled pixel visits its whole tile, plus
 two for the readback; two frames with feedback off): a still view keeps its pages. When one frame requests more than 85 % of the pool, the cache raises the lod bias
@@ -489,8 +513,9 @@ edited rectangle stale; they keep their content until evaluated again.
 **Surface writers.** Meshes with a writer material (`StrataSurfaceWriter`) are drawn top-down and
 composited over the terrain material by the same fill. A page a writer touches waits for its
 writer tile and is evaluated once, with the writers, so a road never appears a moment after
-its ground. Writers show at every distance, in the coarse mips too. See "Surface writers" in
-the addon's `README.md`.
+its ground. Writers show at every distance, in the coarse mips too. The height cache has a
+writer pass of its own, which draws tiles for its own, coarser pages and takes their relief.
+See "Surface writers" in the addon's `README.md`.
 
 **Background refresh.** While every requested page is resident and current or waits for its
 writer tile, the cache draws the on-screen pages that writers touch again, in slot order,
@@ -502,15 +527,40 @@ Neighbouring pages are drawn at different moments, so a fast change shows page e
 pass is done: invalidate the writer for an instant change. Terrain-only pages change through
 edits alone and are not refreshed.
 
-The cache holds the material without custom fragment code, evaluated by the same functions as
-the terrain shader (`terrain_surface_core.gdshaderinc`, which the compute fill splices into
-GLSL), with texture bombing applied.
+The cache holds the material evaluated by the same functions as the terrain shader
+(`terrain_surface_core.gdshaderinc`, which the compute fill splices into GLSL), with texture
+bombing applied. A material's custom fragment code is spliced in too and runs once per cell,
+without a camera (see [Custom material shader code](#custom-material-shader-code)).
+
+**Baked pages** (`surface_cache_baked_pages`, default on; `surface_cache_baked_path`). The
+coarse mips can come from disk. `StrataSurfaceCacheBaker` (a node: add it to the running scene
+and call `start(renderer, terrain, camera, streamer, path)`, the last two optional; the window
+must render, and it emits `finished(result)`) moves the camera over the terrain tile by tile so
+that each tile is covered by full terrain data, has the cache fill the pages of the mips from
+`first_mip` (default 7) up with their writers, reads their BC3 and BC5 blocks back from the
+atlases and writes them, Zstandard compressed with an index, to `surface_cache_pages.bin`
+beside the runtime data (`StrataSurfaceCachePages`; an empty `surface_cache_baked_path` means
+that file). A renderer showing runtime data opens it, and the cache then reads a missing page
+of those mips on a worker thread and copies its blocks into the slot: no page fill and no
+writer tile. Such a page is static: it is not evaluated again when terrain regions change
+residency tier around the camera, when a writer changes, or by the background refresh, so a
+writer material that changes over time shows that only in the finer mips.
+
+The file is used only while it matches (`stats.surface_cache.baked_status` says so, or why
+not): the same cache layout with compression on, the same material settings and custom
+fragment code, and the runtime data's bake revision. With distance UVs on, a page's far blend
+follows the pixel footprint, so a mip is used only where the blend baked into it is the
+current one (the coarsest mips are fully far at any resolution; bake at the window height and
+field of view the game runs at for the finest). Changed textures and added, moved or edited
+surface writers are not detected: bake again after those. A page that cannot be read is filled
+instead. An exported project must include the file (an export filter such as `*.bin`).
 
 **Shading from the cache (off by default).** With `surface_cache_shading` the terrain takes
-colour, normal, roughness, metallic and AO of ground up to `surface_cache_shading_max_slope`
-(45°) from the cache instead of evaluating its materials, at the mip matching the pixel
-footprint plus `surface_cache_shading_lod_bias`. `surface_cache_filter` sets how cells are
-read:
+colour, normal and roughness from the cache on every slope instead of evaluating its
+materials, at the mip matching the pixel footprint plus `surface_cache_shading_lod_bias`. The
+cells are laid out from above, so they stretch on steep ground, which is meant to be covered by
+cliff meshes. Off, the terrain evaluates its materials per pixel and shows no surface writers:
+only shaders that read the cache do. `surface_cache_filter` sets how cells are read:
 
 | Filter | Reads |
 | --- | --- |
@@ -519,9 +569,8 @@ read:
 | Trilinear | bilinear, two mips blended |
 | Anisotropic | the mip of the footprint's short axis, up to `surface_cache_anisotropy` (2, 4 or 8) times finer, sampled along the long axis; grazing ground stays sharp and requests up to that factor squared more pages there |
 
-A page that is not resident yet falls back one mip; past that the pixel is shaded directly, as
-are steeper ground (the top-down cells stretch there) and materials with custom fragment code.
-The far UV blend follows the pixel footprint instead of the camera distance, so each mip holds
+While a pixel's page is not resident, the finest resident coarser page stands in; only pixels
+with no page at all (before the coarsest pages are filled) are shaded directly. The far UV blend follows the pixel footprint instead of the camera distance, so each mip holds
 its share: a footprint counts as the distance at which flat ground seen from
 `surface_cache_shading_eye_height` has it. Albedo is stored sRGB-encoded, so the bilinear
 filters blend it in that encoding.
@@ -533,15 +582,15 @@ the pixel footprint, with or without cache shading, and draw the page edges as d
 | View | Colours |
 | --- | --- |
 | Pages | each page in a random colour |
-| Status | green current; yellow stale (waiting to be filled again); cyan waiting for its writer tile; blue being redrawn by the background refresh; purple coarser than the footprint asks because the pool is full (`pressure_bias`); orange one mip coarser because the page is missing, red two or more (the pixel is shaded directly); magenta no page |
+| Status | green current; yellow stale (waiting to be filled again); cyan waiting for its writer tile; blue being redrawn by the background refresh; purple coarser than the footprint asks because the pool is full (`pressure_bias`); orange one mip coarser because the page is missing, red two or more; magenta no page |
 | Age | time since the page was last filled: green new, yellow at half of `surface_cache_debug_age_seconds` (10 s), red at it or older |
 
 The renderer uploads each slot's state and age (`StrataSurfaceCache.debug_slot_image()`) every
 frame while a view is on.
 
 **Displacement.** With `surface_cache_displacement` (default on) the terrain shader reads near
-relief from the mip whose cell matches `displacement_vertex_spacing` (bilinear between corner
-heights), and evaluates the material directly where that page is not resident yet and beyond
+relief from the height cache's page of the mip whose cell matches `displacement_vertex_spacing`
+(bilinear between corner heights), and evaluates the material directly where that page is not resident yet and beyond
 the near UV distance.
 
 **Parallax (prototype, off by default).** `parallax_mode` marches each near pixel's view ray
@@ -550,7 +599,8 @@ footprint minus the relief mip's, scaled by `parallax_strength`, inside a shell 
 ±`parallax_depth` metres around the mesh surface along the smooth normal. Smooth reads the
 fine mip bilinearly; Columns reads it per cell (flat-topped columns whose walls show the
 column's texel darkened by `parallax_wall_shade`). `parallax_min_level` sets the finest mip
-read, `parallax_radius` the fade distance, `parallax_steps` the step limit (one step per cell
+read (no finer than `surface_cache_height_min_mip`, the finest the height cache holds),
+`parallax_radius` the fade distance, `parallax_steps` the step limit (one step per cell
 crossed, plus five to refine the hit) and `parallax_debug` shows hit height and walls (1) or
 mip and step share (2). With displacement off the whole relief is marched. It moves only the
 position the material is evaluated at: no depth is written, nothing is cast into shadow maps,
@@ -577,8 +627,9 @@ if (strata_ground_sample(world_position, footprint, ground)) {
 ```
 
 `strata_ground_sample()` takes the finest resident mip at or above the pixel footprint's and
-returns the ground's linear albedo, AO, world normal, roughness, metallic, the terrain's
-specular level and the rendered ground height. Inside the displacement radius that height
+returns the ground's linear albedo, world normal, roughness, the terrain's specular level and
+the rendered ground height, read from the finest resident height page from that mip upwards.
+`StrataGround.ao` is always 1 (the cache holds no ambient occlusion) and there is no metallic. Inside the displacement radius that height
 includes the relief as the terrain mesh shows it: read at the mip whose cells match
 `displacement_vertex_spacing` (published in `strata_cache_surface.z`), interpolated between
 those vertices, along the smooth terrain normal, with the terrain's distance fade. It returns
@@ -593,12 +644,15 @@ shaders written against the earlier clipmap and returns 1 while the cache is ena
 The page lookup itself is `shaders/strata_virtual_texture.gdshaderinc`: define
 `STRATA_VT_TABLE`, `STRATA_VT_PARAMS` and `STRATA_VT_LAYOUT` to your page table sampler and
 the two parameter vectors, include it, and call `strata_vt_locate(position, mip, atlas)` or
-`strata_vt_find(position, first_mip, atlas)`.
+`strata_vt_find(position, first_mip, atlas)`. With `STRATA_VT_HEIGHT_TABLE` and
+`STRATA_VT_HEIGHT_LAYOUT` defined too (the height cache's page table and its slots per atlas
+side and finest mip), `strata_vt_locate_height()` and `strata_vt_find_height()` look up the
+height cache.
 
 Parameters are sent only when they change (a global texture parameter dirties every material
 using it). `StrataRenderer.get_stats().surface_cache` reports the status, the pages resident,
-requested and missing, those waiting for a writer tile, the pressure bias, memory and the
-cells filled in the last frame; `surface_cache_feedback` and `surface_writers` report the
+requested and missing, those waiting for a writer tile, the pressure bias, memory, whether the
+atlases are compressed, the baked pages' status and the cells filled in the last frame; `surface_cache_feedback` and `surface_writers` report the
 feedback pass and the writer tiles. `get_surface_cache()` returns the cache.
 
 **Cost** (RX 9070 XT, 2386 × 1200 editor viewport; a 4 km island level of a game using Strata,
@@ -615,6 +669,14 @@ feedback pass and the writer tiles. `get_surface_cache()` returns the cache.
 - Anisotropic at ratio 4 fitted the 1,058 slots with a pressure bias of 0.36; at ratio 8 the
   view requested 1,316 pages.
 
+These were measured with the earlier layout of 13 bytes per cell in one pool. With the current
+one (RTX 4090 Laptop GPU, 1920 × 1200; the same level at 256 texels per metre, 256-cell pages,
+1,125 surface slots) the surface takes 203 MB and the heights 79 MB (288 pages), where the
+earlier layout took 1,015 MB. Compressed and uncompressed captures differ by 0.8 to 2.0 of 255
+per channel on average. Baked from mip 7, the pages file held 1,364 pages in 144 MB; until the
+first view was complete the cache then spent 52 ms of GPU time instead of 350 ms (630 writer
+tiles drawn without the file, 305 with it).
+
 ## Custom material shader code
 
 `StrataMaterial.custom_fragment_code` is the body of a function the renderer adds to the
@@ -629,6 +691,14 @@ void strata_material_<id>(inout StrataSurface s, in StrataContext c) {
 It runs once per pixel for each blended material that has code, before blending, and its
 result is weighted like the material's textures. All vectors are in the terrain's local space
 (the `StrataTerrain3D` node's axes, Y up). `TIME` and the other global built-ins are available.
+
+With the terrain shaded from the surface cache (`surface_cache_shading`) the code runs once
+per cache cell instead, when the page is filled, and without a camera: `c.view` is straight
+up, `c.world_position` the terrain-local point and `c.screen_uv` the screen centre, and
+`s.emission`, `s.metallic` and `s.ao` are not kept. The code must then also compile as GLSL
+450 (no fragment built-ins such as `TIME`, no textures); otherwise the cache holds the
+material without it. What the code derives from the view direction (a glossy rim, say) is
+fixed in the page.
 
 | `s` (`StrataSurface`, read and write) | Starts as |
 | --- | --- |
@@ -647,7 +717,7 @@ result is weighted like the material's textures. All vectors are in the terrain'
 | `vec3 geometric_normal` | the lighting normal without any material normal map |
 | `vec2 uv` | the top projection's texture coordinate, `position.xz * uv_scale` |
 | `vec2 screen_uv` | the screen position, as `SCREEN_UV` |
-| `vec3 axis_weights` | the material's triplanar weights for the X, Y (top) and Z projections |
+| `vec3 axis_weights` | the material's weights for the X, Y (top) and Z projections |
 | `float weight` | the material's final blend weight at this point, above 0 and at most 1 |
 | `float height` | the material's ORMH height, 0.5 neutral |
 | `int id` | the material's ID, its index in the material list |
@@ -726,7 +796,9 @@ the include changes.
 
 With a `storage_directory`, a terrain keeps
 [one file per layer, per cooked channel, for the bake and for the material controls](index.md#where-the-data-lives).
-All are binary `.res` resources, written through a temporary `<name>~.res` file.
+All are binary `.res` resources, written through a temporary `<name>~.res` file. Baked
+surface cache pages, when made, are `surface_cache_pages.bin` beside the runtime data (see
+[Surface cache](#surface-cache)).
 
 A contribution layer stores no merged channel. `contributions/<layer_id>/` holds one
 `StrataContribution` file per contributor revision (named after its key, a hash of it, the

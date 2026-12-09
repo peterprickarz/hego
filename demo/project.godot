@@ -121,3 +121,11 @@ strata_cache_sampling={
 "type": "vec4",
 "value": Vector4(0, 0, 0, 0)
 }
+strata_cache_height_table={
+"type": "sampler2D",
+"value": ""
+}
+strata_cache_height_layout={
+"type": "ivec4",
+"value": Vector4i(0, 0, 0, 0)
+}

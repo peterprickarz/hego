@@ -13,7 +13,13 @@ func run() -> void:
 	check(material.height_blend_contrast == 0.0 and material.height_blend_bias == 0.0, "Legacy/default resources preserve the original blend")
 	check(material.roughness_scale == 1.0 and material.roughness_bias == 0.0, "Default roughness remap is identity")
 	check(material.triplanar_sharpness == 4.0, "Default triplanar transition sharpness is four")
-	check(material.projection == StrataMaterial.ProjectionMode.TRIPLANAR, "Default projection is triplanar")
+	check(material.projection == StrataMaterial.ProjectionMode.BIPLANAR, "Default projection is biplanar")
+	var triplanar_file := FileAccess.open("user://terrain-material-triplanar.tres", FileAccess.WRITE)
+	triplanar_file.store_string('[gd_resource type="Resource" script_class="StrataMaterial" load_steps=2 format=3]\n[ext_resource type="Script" path="res://addons/strata/strata_material.gd" id="1"]\n[resource]\nscript = ExtResource("1")\nprojection = 0\n')
+	triplanar_file.close()
+	var triplanar := ResourceLoader.load("user://terrain-material-triplanar.tres", "", ResourceLoader.CACHE_MODE_IGNORE) as StrataMaterial
+	check(triplanar != null and triplanar.projection == StrataMaterial.ProjectionMode.BIPLANAR, "A saved triplanar projection (0) loads as biplanar")
+	DirAccess.remove_absolute("user://terrain-material-triplanar.tres")
 	var projection_material := StrataMaterial.new()
 	var projection_changes := [0]
 	projection_material.changed.connect(func() -> void: projection_changes[0] += 1)

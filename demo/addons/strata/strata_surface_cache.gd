@@ -14,17 +14,28 @@ extends RefCounted
 ## texels. top_mip is the coarsest mip whose pages over the terrain fit its table.
 ##
 ## Page table: one R16 texture with a mip per page mip, 0 for an absent page, otherwise
-## (slot + 1) / 65535. Pool: four texture arrays used as atlases, slots_per_side² slots per
+## (slot + 1) / 65535. Pool: three texture arrays used as atlases, slots_per_side² slots per
 ## layer, each slot page_size + 2 * BORDER cells wide (the border repeats the neighbouring
 ## pages' cells, for filtering and for corner heights):
-##   albedo  RGBA8   sRGB-encoded albedo after the macro tint (centre of cell), A ambient occlusion
-##   normal  RGBA8   octahedral terrain-local normal (RG, Y up), B roughness, A metallic
+##   albedo  BC3     sRGB-encoded albedo after the macro tint (centre of cell), A roughness
+##   normal  BC5     terrain-local normal x and z, * 0.5 + 0.5 (y is positive: sqrt(1 - x² - z²))
 ##   height  RG16    at the cell corner g * texel: R base height, unorm over height_decode()
 ##                   (1 + t * 65534) / 65535 with t = (height - min) / range, 0 in holes;
 ##                   G material relief there (terrain_material_relief(), metres along the normal,
 ##                   before displacement_strength and the camera fade), relief / (2 *
 ##                   RELIEF_RANGE) + 0.5
-##   cover   R8      how much of the cell surface writers replaced (StrataSurfaceWriter; 0 none)
+## The cache holds no ambient occlusion and no metallic: the terrain is a dielectric, and its
+## large-scale occlusion comes from the macro map and the AO overlay at shading time.
+##
+## Albedo and normal are block compressed (a byte per cell each). A block-compressed texture
+## cannot be written by a compute shader, so the fill writes a page into scratch textures, an
+## encoder (_ENCODE_GLSL) packs each 4x4 cells into one integer texel holding the block's 16
+## bytes, and RenderingDevice.texture_copy() moves those texels into the atlases, which is a
+## plain byte copy. With `compressed` off, or where the device lacks the formats, the atlases
+## are RGBA8 and RG16 and the fill writes them directly (8 bytes per cell). Shaders read both
+## the same way; Godot samples either without sRGB decoding, so readers decode the albedo.
+## An RG8 atlas would not do for the normal: Godot shows a two-channel 8-bit RenderingDevice
+## texture to shaders as luminance and alpha (r, r, r, g).
 ##
 ## Requests come from the screen (StrataVirtualTextureFeedback: the page under every drawn pixel
 ## on or near the terrain surface, at its footprint), from the displaced mesh (the relief mip around the camera) and from the
@@ -32,7 +43,11 @@ extends RefCounted
 ## requested pages make room. A page a surface writer touches (StrataSurfaceWriter, drawn
 ## top-down by strata_surface_writer_pass.gd) waits for its writer tile and is evaluated once,
 ## with the writers composited over the terrain material.
-## The cache holds the material without custom fragment code (that depends on the view).
+## The cache holds the materials' custom fragment code (StrataMaterial.custom_fragment_code) as
+## evaluated without a camera: its view is straight up, and emission is not kept.
+##
+## The coarse mips can come from disk instead (baked_pages, written by
+## StrataSurfaceCacheBaker): such pages are loaded, not filled, and stay as baked.
 ##
 ## StrataRenderer owns one cache per terrain (StrataRenderSettings.surface_cache_enabled). It
 ## binds the page table and atlases to its own shader and, when publish_globals is set,
@@ -41,6 +56,8 @@ extends RefCounted
 
 ## Cells of border around a page in its slot.
 const BORDER := 4
+## Fills the encoder takes in one pass at most (layers of the scratch textures).
+const SCRATCH_LAYERS := 16
 ## Largest material relief (metres either way) the height atlas holds: 16 m over 16 bits, a
 ## quarter of a millimetre per step.
 const RELIEF_RANGE := 8.0
@@ -62,6 +79,10 @@ const GLOBAL_PARAMETERS := {
 	"strata_cache_albedo": RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2DARRAY,
 	"strata_cache_normal": RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2DARRAY,
 	"strata_cache_height": RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2DARRAY,
+	# The height cache's page table, and its slots per atlas side (x) and the page mip its table's
+	# mip 0 holds (y).
+	"strata_cache_height_table": RenderingServer.GLOBAL_VAR_TYPE_SAMPLER2D,
+	"strata_cache_height_layout": RenderingServer.GLOBAL_VAR_TYPE_IVEC4,
 	# cell size (m) of mip 0, page size (cells), border (cells), top mip
 	"strata_cache_params": RenderingServer.GLOBAL_VAR_TYPE_VEC4,
 	# first page of mip 0 (xy), page table size at mip 0, slots per atlas side
@@ -105,6 +126,15 @@ const _INT_ARRAYS := ["top_texture_slots", "projection_modes"]
 const _FLOAT_SLOTS := {"region_origin": 0, "region_extent": 2, "region_spacing": 3, "field_origin": 4, "field_size": 6, "crease_cosine": 8, "terrain_tint_strength": 9, "terrain_ao_strength": 10, "far_uv_factor": 11, "cell_bombing_size": 12, "uv_near_distance": 13, "uv_far_distance": 14, "surface_cache_pixel_angle": 15, "surface_cache_bake_lod_bias": 16, "surface_cache_shading_eye_height": 17}
 const _INT_SLOTS := {"region_cells": 0, "region_grid": 1, "region_lattice": 3, "height_scale": 5, "height_apron": 6, "material_ids_scale": 7, "material_ids_apron": 8, "holes_scale": 9, "holes_apron": 10, "macro_scale": 11, "macro_apron": 12, "far_level": 13, "coarse_level": 14, "has_far_tier": 15, "has_coarse_maps": 16, "has_material_maps": 17, "has_holes": 18, "has_terrain_macro_map": 19, "height_blend_enabled": 20, "triangle_height_sampling": 21, "smooth_shading": 22, "cell_bombing": 23, "distance_uv_enabled": 24, "surface_cache_shading": 25}
 const _VECTOR_UNIFORMS := ["region_origin", "field_origin", "field_size", "region_grid", "region_lattice"]
+## Scalar uniforms a page's content depends on besides the material arrays and the far UV blend
+## (bake_content()): tint strength, far UV factor, bombing size and the bake lod bias; height
+## blending, triangle sampling, smooth shading, bombing, distance UVs and cache shading.
+const _BAKE_FLOAT_SLOTS := [9, 11, 12, 16]
+const _BAKE_INT_SLOTS := [20, 21, 22, 23, 24, 25]
+## Largest difference of a mip's far UV blend between the bake and now at which its baked pages
+## are still used.
+const _BAKE_BLEND_TOLERANCE := 0.05
+const _Pages := preload("res://addons/strata/strata_surface_cache_pages.gd")
 ## Sampled maps after the three material arrays (bindings 3-18): name, filter (0 nearest, 1 linear).
 const _MAP_BINDINGS := [["region_table", 0], ["height_regions", 1], ["material_ids_regions", 0], ["material_weights_regions", 0], ["holes_regions", 0], ["macro_regions", 1], ["height_far_regions", 1], ["material_ids_far_regions", 0], ["material_weights_far_regions", 0], ["holes_far_regions", 0], ["macro_far_regions", 1], ["coarse_height", 1], ["coarse_material_ids", 0], ["coarse_material_weights", 0], ["coarse_holes", 0], ["coarse_macro", 1]]
 
@@ -134,19 +164,26 @@ layout(set = 0, binding = 19, std430) restrict readonly buffer Parameters {
 	int projection_modes[32]; float material_displacement[32]; float height_blend_contrasts[32]; float height_blend_biases[32];
 	float material_roughness_scales[32]; float material_roughness_biases[32]; float top_material_displacement[32]; float material_bombing[32];
 	float pf[32]; int pi[32];
+	// Values of the materials' custom fragment parameters (set_material_hooks()).
+	float hook_values[128];
 };
+// A cache holds the surface or the heights (StrataSurfaceCache.content).
+#ifdef STRATA_FILL_HEIGHTS
+layout(set = 0, binding = 20, rg16) restrict writeonly uniform image2DArray height_out;
+#else
 layout(set = 0, binding = 20, rgba8) restrict writeonly uniform image2DArray albedo_out;
-layout(set = 0, binding = 21, rgba8) restrict writeonly uniform image2DArray normal_out;
-layout(set = 0, binding = 22, rg16) restrict writeonly uniform image2DArray height_out;
-layout(set = 0, binding = 23, r8) restrict writeonly uniform image2DArray cover_out;
+layout(set = 0, binding = 21, rg16) restrict writeonly uniform image2DArray normal_out;
+#endif
 // Writer pass tile (strata_surface_writer_pass.gd), premultiplied over-composite of the writers,
 // three outputs side by side (fill.tile_width texels each):
 //   0 albedo   linear albedo, A coverage
 //   1 normal   ground-space normal xz * 0.5 + 0.5, roughness, A coverage
-//   2 surface  AO, relief * 0.25 + 0.5, metallic, A coverage
+//   2 relief   relief * 0.25 + 0.5 (R), A coverage
 layout(set = 1, binding = 0) uniform sampler2D writer_tile;
 // rect_origin: the slot's first cell at its mip; store_origin: its first texel in atlas layer `layer`.
-layout(push_constant, std430) uniform Fill { ivec2 rect_origin; ivec2 rect_size; int level; int layer; float texel; int writers; ivec2 tile_origin; int tile_width; int pad; ivec2 store_origin; vec2 height_decode; } fill;
+// scratch: the scratch layer albedo and normal are written to, from its origin (compressed
+// atlases), or -1 when they go to the atlases like the heights.
+layout(push_constant, std430) uniform Fill { ivec2 rect_origin; ivec2 rect_size; int level; int layer; float texel; int writers; ivec2 tile_origin; int tile_width; int scratch; ivec2 store_origin; vec2 height_decode; } fill;
 #define writer_albedo_at(t) texelFetch(writer_tile, (t), 0)
 #define writer_normal_at(t) texelFetch(writer_tile, (t) + ivec2(fill.tile_width, 0), 0)
 #define writer_surface_at(t) texelFetch(writer_tile, (t) + ivec2(2 * fill.tile_width, 0), 0)
@@ -199,12 +236,11 @@ vec3 cache_linear_to_srgb(vec3 c) {
 	return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
 }
 
-// Octahedral encoding around +Y (the terrain up axis), mapped to 0..1.
-vec2 cache_octahedral(vec3 n) {
-	n /= abs(n.x) + abs(n.y) + abs(n.z);
-	vec2 e = n.xz;
-	if (n.y < 0.0) { e = (vec2(1.0) - abs(e.yx)) * vec2(e.x >= 0.0 ? 1.0 : -1.0, e.y >= 0.0 ? 1.0 : -1.0); }
-	return e * 0.5 + 0.5;
+// The normal atlas holds x and z of the unit terrain-local normal, mapped to 0..1; readers
+// rebuild a positive y. A normal that points below the horizon is laid onto it.
+vec2 cache_encode_normal(vec3 n) {
+	if (n.y < 0.0) { n = normalize(vec3(n.x, 0.0, n.z)); }
+	return n.xz * 0.5 + 0.5;
 }
 
 // The height atlas (RG16 unorm, see the class description): base height over fill.height_decode
@@ -215,7 +251,7 @@ vec2 cache_encode_height(bool hole, float base, float relief) {
 	return vec2((1.0 + t * 65534.0) / 65535.0, clamp(relief / (2.0 * %RELIEF_RANGE%) + 0.5, 0.0, 1.0));
 }
 
-// With cache shading the terrain reads colour, normal and ORM from the cache, far UV blend
+// With cache shading the terrain reads colour, normal and roughness from the cache, far UV blend
 // included: a mip holds the blend of the footprint that reads it (uv_blend_footprint() in
 // terrain_surface.gdshader). Without it the cache holds the near UVs.
 float cache_far_mix(float texel) {
@@ -235,7 +271,9 @@ void main() {
 	ivec2 cell = fill.rect_origin + local;
 	ivec3 store = ivec3(fill.store_origin + local, fill.layer);
 	float texel = fill.texel;
-	// Colour, normal and ORM at the cell centre with a footprint of one cell, so the material
+	ivec2 tile = cell - fill.tile_origin;
+#ifndef STRATA_FILL_HEIGHTS
+	// Colour, normal and roughness at the cell centre with a footprint of one cell, so the material
 	// mip matches the page's (128 texels/m material on a 1/128 m mip 0 is copied texel for texel).
 	vec2 centre = (vec2(cell) + vec2(0.5)) * texel;
 	vec2 smooth_gradient = terrain_smooth_gradient(centre);
@@ -245,20 +283,17 @@ void main() {
 	vec3 point_dy = vec3(0.0, smooth_gradient.y * texel, texel);
 	vec2 gradient = base_shading_gradient(centre, smooth_gradient);
 	vec3 geometric_normal = normalize(vec3(-gradient.x, 1.0, -gradient.y));
-	vec3 color; vec3 orm; vec3 normal; float discarded;
-	terrain_surface_evaluate(centre, base_point, point_dx, point_dy, projection_normal, geometric_normal, cache_far_mix(texel), color, orm, normal, discarded);
+	vec3 color; vec3 orm; vec3 normal; vec3 emission; float discarded;
+	// Custom fragment code runs without a camera: the view is straight up. Emission is not kept.
+	terrain_surface_evaluate(centre, base_point, point_dx, point_dy, projection_normal, geometric_normal, cache_far_mix(texel),
+		vec3(0.0, 1.0, 0.0), base_point, vec2(0.5), color, orm, normal, emission, discarded);
 	vec4 macro = terrain_macro_sample(centre);
 	color *= mix(vec3(1.0), macro.rgb, terrain_tint_strength);
-	float ao = clamp(orm.r, 0.0, 1.0) * mix(1.0, macro.a, terrain_ao_strength);
 	float roughness = clamp(orm.g, 0.04, 1.0);
-	float metallic = clamp(orm.b, 0.0, 1.0);
-	float cover = 0.0;
-	ivec2 tile = cell - fill.tile_origin;
 	if (fill.writers != 0) {
 		// Writers over the finished terrain surface (after the macro tint: writers keep their colour).
 		vec4 wa = writer_albedo_at(tile);
 		vec4 wn = writer_normal_at(tile);
-		vec4 ws = writer_surface_at(tile);
 		color = color * (1.0 - wa.a) + max(wa.rgb, vec3(0.0));
 		if (wn.a > 0.0001) {
 			// Ground-space detail (Y up over flat ground) laid onto the terrain's lighting normal,
@@ -269,13 +304,11 @@ void main() {
 			normal = normalize(mix(normal, normalize(written), clamp(wn.a, 0.0, 1.0)));
 			roughness = clamp(roughness * (1.0 - wn.a) + wn.b, 0.04, 1.0);
 		}
-		ao = clamp(ao * (1.0 - ws.a) + ws.r, 0.0, 1.0);
-		metallic = clamp(metallic * (1.0 - ws.a) + ws.b, 0.0, 1.0);
-		cover = clamp(max(wa.a, max(wn.a, ws.a)), 0.0, 1.0);
 	}
-	imageStore(albedo_out, store, vec4(cache_linear_to_srgb(color), ao));
-	imageStore(normal_out, store, vec4(cache_octahedral(normal), roughness, metallic));
-	imageStore(cover_out, store, vec4(cover));
+	ivec3 surface_store = fill.scratch >= 0 ? ivec3(local, fill.scratch) : store;
+	imageStore(albedo_out, surface_store, vec4(cache_linear_to_srgb(color), roughness));
+	imageStore(normal_out, surface_store, vec4(cache_encode_normal(normal), 0.0, 0.0));
+#else
 	// Heights at the cell corner: displaced vertices on the mip's lattice read their own value.
 	vec2 corner = vec2(cell) * texel;
 	vec2 corner_gradient = terrain_smooth_gradient(corner);
@@ -284,10 +317,11 @@ void main() {
 	float relief = terrain_material_relief(vec3(corner.x, corner_height, corner.y), corner_normal, 0.0);
 	if (fill.writers != 0) {
 		vec4 ws = writer_fetch_surface_corner(tile);
-		if (ws.a > 0.0001) { relief = relief * (1.0 - ws.a) + (ws.g - 0.5 * ws.a) * 4.0; }
+		if (ws.a > 0.0001) { relief = relief * (1.0 - ws.a) + (ws.r - 0.5 * ws.a) * 4.0; }
 	}
 	bool hole = has_holes && terrain_cell_hole(corner);
-	imageStore(height_out, ivec3(store.xy, fill.layer), vec4(cache_encode_height(hole, corner_height, relief), 0.0, 0.0));
+	imageStore(height_out, store, vec4(cache_encode_height(hole, corner_height, relief), 0.0, 0.0));
+#endif
 }
 """
 
@@ -296,6 +330,114 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, r16) restrict writeonly uniform image2D table;
 layout(push_constant, std430) uniform Entry { ivec2 texel; float value; float pad; } entry;
 void main() { imageStore(table, entry.texel, vec4(entry.value)); }
+"""
+
+## Block encoder of the compressed atlases: one invocation per 4x4 cells of a scratch layer
+## (z), writing the block's 16 bytes as one RGBA32UI texel (R the first four bytes, low byte
+## first). Albedo becomes BC3 (bytes 0-7 the alpha block: roughness; 8-15 the colour block),
+## the normal BC5 (two alpha-style blocks: x, z).
+const _ENCODE_GLSL := """#version 450
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(set = 0, binding = 0, rgba8) uniform restrict readonly image2DArray albedo_in;
+layout(set = 0, binding = 1, rg16) uniform restrict readonly image2DArray normal_in;
+layout(set = 0, binding = 2, rgba32ui) uniform restrict writeonly uimage2DArray albedo_blocks;
+layout(set = 0, binding = 3, rgba32ui) uniform restrict writeonly uimage2DArray normal_blocks;
+layout(push_constant, std430) uniform Encode { int blocks; int pad0; int pad1; int pad2; } encode;
+
+// One channel as a BC4 block: two 8-bit end values and a 3-bit index per cell into the eight
+// values spread evenly between them. The end values bracket the block's range, so a channel
+// with more than 8 bits (the normal) keeps steps finer than 1/255 where it varies little.
+uvec2 encode_single(float v[16]) {
+	float low = v[0]; float high = v[0];
+	for (int i = 1; i < 16; i++) { low = min(low, v[i]); high = max(high, v[i]); }
+	uint a0 = uint(clamp(ceil(high * 255.0 - 0.002), 0.0, 255.0));
+	uint a1 = uint(clamp(floor(low * 255.0 + 0.002), 0.0, 255.0));
+	uvec2 block = uvec2(a0 | (a1 << 8), 0u);
+	// Equal end values: every index 0 (the first end value).
+	if (a0 <= a1) { return block; }
+	float scale = 7.0 / float(a0 - a1);
+	for (int i = 0; i < 16; i++) {
+		// Steps from a0 towards a1; the block's index order is a0, a1, then the six between.
+		uint steps = uint(clamp((float(a0) - v[i] * 255.0) * scale + 0.5, 0.0, 7.0));
+		uint index = steps == 0u ? 0u : (steps == 7u ? 1u : steps + 1u);
+		int bit = 16 + 3 * i;
+		if (bit < 32) {
+			block.x |= index << bit;
+			if (bit > 29) { block.y |= index >> (32 - bit); }
+		} else {
+			block.y |= index << (bit - 32);
+		}
+	}
+	return block;
+}
+
+vec3 expand_565(ivec3 q) {
+	return vec3(float((q.r << 3) | (q.r >> 2)), float((q.g << 2) | (q.g >> 4)), float((q.b << 3) | (q.b >> 2))) / 255.0;
+}
+
+// Colour as a BC1 block in its four-colour form (BC3 always reads it so): two RGB565 end
+// colours and a 2-bit index per cell. The end colours are the corners of the block's colour
+// box, on the diagonal its colours run along, pulled in slightly; then the best fit of the
+// cells' positions on that line (two rounds), which matters where the box is a poor guess.
+uvec2 encode_color(vec3 c[16]) {
+	vec3 low = c[0]; vec3 high = c[0]; vec3 mean = c[0];
+	for (int i = 1; i < 16; i++) { low = min(low, c[i]); high = max(high, c[i]); mean += c[i]; }
+	mean /= 16.0;
+	vec2 covariance = vec2(0.0);
+	for (int i = 0; i < 16; i++) {
+		vec3 d = c[i] - mean;
+		covariance += d.rg * d.b;
+	}
+	vec3 inset = (high - low) / 16.0 - vec3(0.5 / 255.0);
+	vec3 e0 = clamp(high - inset, 0.0, 1.0);
+	vec3 e1 = clamp(low + inset, 0.0, 1.0);
+	if (covariance.x < 0.0) { float s = e0.r; e0.r = e1.r; e1.r = s; }
+	if (covariance.y < 0.0) { float s = e0.g; e0.g = e1.g; e1.g = s; }
+	for (int round_index = 0; round_index < 2; round_index++) {
+		vec3 axis = e1 - e0;
+		float span = dot(axis, axis);
+		if (span < 1.0e-7) { break; }
+		// Least squares end colours for the cells' rounded positions t on the line.
+		float aa = 0.0; float ab = 0.0; float bb = 0.0; vec3 ax = vec3(0.0); vec3 bx = vec3(0.0);
+		for (int i = 0; i < 16; i++) {
+			float t = floor(clamp(dot(c[i] - e0, axis) / span, 0.0, 1.0) * 3.0 + 0.5) / 3.0;
+			aa += (1.0 - t) * (1.0 - t); ab += (1.0 - t) * t; bb += t * t;
+			ax += (1.0 - t) * c[i]; bx += t * c[i];
+		}
+		float determinant = aa * bb - ab * ab;
+		if (abs(determinant) < 1.0e-4) { break; }
+		e0 = clamp((ax * bb - bx * ab) / determinant, 0.0, 1.0);
+		e1 = clamp((bx * aa - ax * ab) / determinant, 0.0, 1.0);
+	}
+	ivec3 q0 = ivec3(e0 * vec3(31.0, 63.0, 31.0) + 0.5);
+	ivec3 q1 = ivec3(e1 * vec3(31.0, 63.0, 31.0) + 0.5);
+	uvec2 block = uvec2(uint((q0.r << 11) | (q0.g << 5) | q0.b) | (uint((q1.r << 11) | (q1.g << 5) | q1.b) << 16), 0u);
+	vec3 first = expand_565(q0);
+	vec3 axis = expand_565(q1) - first;
+	float span = dot(axis, axis);
+	if (span < 1.0e-7) { return block; }
+	for (int i = 0; i < 16; i++) {
+		// Steps from the first end colour; the index order is first, second, then the two between.
+		uint steps = uint(clamp(dot(c[i] - first, axis) / span, 0.0, 1.0) * 3.0 + 0.5);
+		uint index = steps == 0u ? 0u : (steps == 3u ? 1u : steps + 1u);
+		block.y |= index << (2 * i);
+	}
+	return block;
+}
+
+void main() {
+	ivec3 block = ivec3(gl_GlobalInvocationID);
+	if (block.x >= encode.blocks || block.y >= encode.blocks) { return; }
+	vec3 color[16]; float roughness[16]; float normal_x[16]; float normal_z[16];
+	for (int i = 0; i < 16; i++) {
+		ivec3 at = ivec3(block.xy * 4 + ivec2(i & 3, i >> 2), block.z);
+		vec4 a = imageLoad(albedo_in, at);
+		vec2 n = imageLoad(normal_in, at).rg;
+		color[i] = a.rgb; roughness[i] = a.a; normal_x[i] = n.x; normal_z[i] = n.y;
+	}
+	imageStore(albedo_blocks, block, uvec4(encode_single(roughness), encode_color(color)));
+	imageStore(normal_blocks, block, uvec4(encode_single(normal_x), encode_single(normal_z)));
+}
 """
 
 ## Cell edge of mip 0 in metres (1 / texels per metre).
@@ -343,6 +485,38 @@ var top_mip := 0
 var resolution := 0
 var levels := 0
 var publish_globals := true
+## What the pool holds: the surface (albedo with roughness, and the normal) or the heights (base
+## height and relief). StrataRenderer keeps one cache of each over the same layout, so a page
+## key names the same ground in both; the heights follow the surface's requests through
+## pages_covering(). Set before configure().
+enum Content { SURFACE, HEIGHTS }
+var content := Content.SURFACE
+## Finest mip the cache holds. The height cache's is the mip whose cells are the finest relief
+## the parallax ray reads. The page table starts at this mip (table_first_mip()).
+var min_mip := 0
+## Pages the last update() asked for (after the pool pressure), for pages_covering().
+var requested_pages: Array[Vector3i] = []
+## The pages to hold, instead of the feedback keys (set_requests()).
+var _external: Array[Vector3i] = []
+var _has_external := false
+## Pages kept resident besides the requested ones (hold_pages(): the baker's batch).
+var _held: Array[Vector3i] = []
+## Baked pages: the cache loads the mips they hold from disk instead of filling them, while
+## they match the cache (stats.baked_status says whether, and why not). A loaded page is static:
+## terrain data moving between residency tiers, writers that change and the background refresh
+## leave it alone.
+var baked_pages: _Pages
+## The terrain data's revision, which baked pages must match (StrataRenderer sets it).
+var content_revision := ""
+## Finest baked mip in use (-1: none), what that was decided from, the resident pages that came
+## from the file, and baked pages that could not be read (filled like any other).
+var _bake_from := -1
+var _bake_inputs: Array = []
+var _from_bake := {}
+var _bake_failed := {}
+## Albedo and normal atlases are block compressed (see the class description); false where the
+## layout asked for plain atlases or the device cannot do it. Set by configure().
+var compressed := false
 ## Terrain-local base height range the height atlas encodes (set_height_range()).
 var height_min := -HEIGHT_RANGE_STEP
 var height_range := 2.0 * HEIGHT_RANGE_STEP
@@ -353,8 +527,6 @@ var page_table_texture := Texture2DRD.new()
 var albedo_texture := Texture2DArrayRD.new()
 var normal_texture := Texture2DArrayRD.new()
 var height_texture := Texture2DArrayRD.new()
-## R8: writer coverage of each cell (read by the terrain shader).
-var cover_texture := Texture2DArrayRD.new()
 var stats := {"levels": 0, "resolution": 0, "texels_last_frame": 0, "dispatches_last_frame": 0, "memory_mb": 0.0, "status": "Not configured", "gpu_ms": 0.0, "gpu_ms_total": 0.0, "gpu_samples": 0}
 
 var _rd: RenderingDevice
@@ -404,6 +576,17 @@ var _refill := false
 var _reset_requested := false
 var _textures: Array[RID] = []
 var _textures_dirty := true
+## Compressed atlases: the scratch textures a fill writes (albedo, normal), the encoder's block
+## texels (albedo, normal) and its pipeline. _compression_failed is set on the render thread
+## when the device refuses the formats or the copy: the main thread then lays the pool out
+## again without compression.
+var _wants_compression := true
+var _compression_failed := false
+var _scratch: Array[RID] = []
+var _blocks: Array[RID] = []
+var _encode_shader := RID()
+var _encode_pipeline := RID()
+var _encode_set := RID()
 var _table := RID()
 var _table_views: Array[RID] = []
 var _table_shader := RID()
@@ -427,6 +610,11 @@ var _parameter_bytes := PackedByteArray()
 var _parameter_dirty := true
 var _maps: Dictionary = {}
 var _defines := ""
+## Custom fragment code of the materials as GLSL for the fill, and its parameter values
+## (set_material_hooks()). _hooks_rejected is code that did not compile for the fill.
+var _hook_code := ""
+var _hook_values := PackedFloat32Array()
+var _hooks_rejected := ""
 var _failed := false
 var _globals_owner := false
 var _globals_checked := -1
@@ -482,13 +670,16 @@ static func _global_type_name(type: int) -> String:
 ## Sets the layout over terrain-local [param bounds]; changing it reallocates the pool and the
 ## page table and drops every page. False (with stats.status) when the page table would exceed
 ## MAX_TABLE_SIZE: use larger pages or fewer texels per metre.
-func configure(bounds: Rect2, texels_per_metre: float, cells_per_page: int, slots: int) -> bool:
+func configure(bounds: Rect2, texels_per_metre: float, cells_per_page: int, slots: int, compress := true) -> bool:
 	if not is_finite(texels_per_metre) or texels_per_metre <= 0.0 or not bounds.has_area(): return false
 	cells_per_page = clampi(nearest_po2(cells_per_page), 32, 512)
 	slots = clampi(slots, 64, 16384)
-	var key := "%s|%f|%d|%d" % [bounds, texels_per_metre, cells_per_page, slots]
+	_wants_compression = compress
+	compress = compress and not _compression_failed and content == Content.SURFACE
+	var key := "%s|%f|%d|%d|%s|%d|%d" % [bounds, texels_per_metre, cells_per_page, slots, compress, content, min_mip]
 	if key == _layout_key: return not _failed
 	_layout_key = key
+	compressed = compress
 	_bounds = bounds
 	texel = 1.0 / texels_per_metre
 	page_size = cells_per_page
@@ -512,14 +703,15 @@ func configure(bounds: Rect2, texels_per_metre: float, cells_per_page: int, slot
 		mip += 1
 	_slot_size = page_size + 2 * BORDER
 	var per_side_max := MAX_ATLAS_SIZE / _slot_size
-	_layers = ceili(float(slots) / float(per_side_max * per_side_max))
+	# At least two layers: Texture2DArrayRD does not take a one-layer array.
+	_layers = maxi(ceili(float(slots) / float(per_side_max * per_side_max)), 2)
 	_slots_per_side = ceili(sqrt(float(slots) / float(_layers)))
 	pool_pages = _layers * _slots_per_side * _slots_per_side
 	resolution = _slots_per_side * _slot_size
 	levels = top_mip + 1
 	_pinned.clear()
 	var pinned_count := 0
-	for m in range(top_mip, -1, -1):
+	for m in range(top_mip, table_first_mip() - 1, -1):
 		var count := ((_last0.x >> m) - (_origin0.x >> m) + 1) * ((_last0.y >> m) - (_origin0.y >> m) + 1)
 		if pinned_count + count > PINNED_PAGES: break
 		pinned_count += count
@@ -534,8 +726,173 @@ func configure(bounds: Rect2, texels_per_metre: float, cells_per_page: int, slot
 	stats.page_size = page_size
 	stats.pool_pages = pool_pages
 	stats.table_size = _size0
-	stats.memory_mb = (_layers * resolution * resolution * 13.0 + _size0 * _size0 * 2.0 * 4.0 / 3.0) / 1048576.0
+	stats.compressed = compressed
+	stats.bytes_per_cell = bytes_per_cell()
+	var scratch_bytes := SCRATCH_LAYERS * _slot_size * _slot_size * 10.0 if compressed else 0.0
+	var table_side := maxi(_size0 >> table_first_mip(), 1)
+	stats.memory_mb = (_layers * resolution * resolution * bytes_per_cell() + scratch_bytes + table_side * table_side * 2.0 * 4.0 / 3.0) / 1048576.0
 	return true
+
+
+## Bytes a cell takes in the atlases: albedo and normal (a byte each block compressed, otherwise
+## 4 + 4), or the heights (4).
+func bytes_per_cell() -> float:
+	if content == Content.HEIGHTS: return 4.0
+	return 2.0 if compressed else 8.0
+
+
+## The pages to hold from now on, in place of the screen's feedback keys (the coarsest mips and
+## the relief square around the camera come on top).
+func set_requests(pages: Array[Vector3i]) -> void:
+	_external = pages
+	_has_external = true
+
+
+## Pages to keep resident besides the requested ones, until called again (empty: none).
+func hold_pages(pages: Array[Vector3i]) -> void:
+	_held = pages
+
+
+## True when a page is resident with current content.
+func is_page_current(key: Vector3i) -> bool:
+	return _resident.has(key) and not _dirty.has(key) and not _asked.has(key) and not _awaiting.has(key)
+
+
+## The terrain-local bounds the cache covers.
+func bounds() -> Rect2:
+	return _bounds
+
+
+## The pages of [param mip] over the bounds, as table coordinates (a page key's x and y).
+func page_range(mip: int) -> Rect2i:
+	return Rect2i(Vector2i.ZERO, Vector2i((_last0.x >> mip) - (_origin0.x >> mip) + 1, (_last0.y >> mip) - (_origin0.y >> mip) + 1))
+
+
+## The pages of [param mip] that page [param key], a coarser one, covers within the bounds.
+func pages_under(key: Vector3i, mip: int) -> Array[Vector3i]:
+	var pages: Array[Vector3i] = []
+	if mip > key.z or mip < 0: return pages
+	var span := 1 << (key.z - mip)
+	var first := Vector2i(key.x + (_origin0.x >> key.z), key.y + (_origin0.y >> key.z)) * span - Vector2i(_origin0.x >> mip, _origin0.y >> mip)
+	var count := page_range(mip).size
+	for y in range(maxi(first.y, 0), mini(first.y + span, count.y)):
+		for x in range(maxi(first.x, 0), mini(first.x + span, count.x)):
+			pages.append(Vector3i(x, y, mip))
+	return pages
+
+
+## What says that baked pages address the same ground: cell size, page size, border, the first
+## page of mip 0 and the table size.
+func bake_layout() -> String:
+	return "%.9f|%d|%d|%d|%d|%d" % [texel, page_size, BORDER, _origin0.x, _origin0.y, _size0]
+
+
+## What a page's content depends on, for the mips from [param first]: a signature of the
+## material arrays, the scalars in _BAKE_*_SLOTS, the custom fragment parameters, the shader
+## defines and the custom fragment code; the terrain data's revision; and per mip the far UV
+## blend it holds, which follows the screen resolution and field of view. Textures and surface
+## writers are not part of it: bake again after changing those.
+func bake_content(first: int) -> Dictionary:
+	var arrays := _MATERIAL_ARRAYS.size() * 128
+	if _parameter_bytes.size() < arrays + 256: return {"signature": "", "revision": content_revision, "far_blend": []}
+	var stable := _parameter_bytes.slice(0, arrays)
+	for slot: int in _BAKE_FLOAT_SLOTS: stable.append_array(_parameter_bytes.slice(arrays + slot * 4, arrays + slot * 4 + 4))
+	for slot: int in _BAKE_INT_SLOTS: stable.append_array(_parameter_bytes.slice(arrays + 128 + slot * 4, arrays + 132 + slot * 4))
+	stable.append_array(_parameter_bytes.slice(arrays + 256))
+	var blend: Array = []
+	for mip in range(first, top_mip + 1): blend.append(snappedf(_far_blend(mip), 0.001))
+	return {"signature": ("%s|%s|%s" % [stable.hex_encode(), _defines, _hook_code]).md5_text(), "revision": content_revision, "far_blend": blend}
+
+
+## The far UV blend the fill gives a mip (cache_far_mix() in the fill shader).
+func _far_blend(mip: int) -> float:
+	var floats := _MATERIAL_ARRAYS.size() * 128
+	var ints := floats + 128
+	var angle := _parameter_bytes.decode_float(floats + int(_FLOAT_SLOTS.surface_cache_pixel_angle) * 4)
+	if _parameter_bytes.decode_s32(ints + int(_INT_SLOTS.surface_cache_shading) * 4) == 0 or _parameter_bytes.decode_s32(ints + int(_INT_SLOTS.distance_uv_enabled) * 4) == 0 or angle <= 0.0: return 0.0
+	var footprint := level_texel(mip) * pow(2.0, -_parameter_bytes.decode_float(floats + int(_FLOAT_SLOTS.surface_cache_bake_lod_bias) * 4))
+	var eye := _parameter_bytes.decode_float(floats + int(_FLOAT_SLOTS.surface_cache_shading_eye_height) * 4)
+	return smoothstep(_parameter_bytes.decode_float(floats + int(_FLOAT_SLOTS.uv_near_distance) * 4), _parameter_bytes.decode_float(floats + int(_FLOAT_SLOTS.uv_far_distance) * 4), sqrt(footprint * eye / angle))
+
+
+## Decides which baked mips the cache loads (_bake_from), when what that depends on changed. A
+## mip is used while its far UV blend is the baked one; the coarsest mips are fully far at any
+## resolution, the finest baked ones may not be.
+func _update_bake_state() -> void:
+	var inputs := [baked_pages, _material_signature, _defines, _hook_code, content_revision, compressed, _layout_key]
+	if inputs == _bake_inputs: return
+	_bake_inputs = inputs
+	_bake_failed.clear()
+	var from := -1
+	var status := "None"
+	if baked_pages != null:
+		var first := baked_pages.first_mip
+		var blocks := _slot_size / 4
+		if content != Content.SURFACE or not compressed: status = "Not used: the atlases are not block compressed"
+		elif baked_pages.layout != bake_layout() or baked_pages.page_bytes != blocks * blocks * 16: status = "Not used: baked for another cache layout"
+		else:
+			var now := bake_content(first)
+			var then := baked_pages.content
+			if str(then.get("signature", "")) != str(now.signature): status = "Not used: the terrain materials changed since the bake"
+			elif str(then.get("revision", "")) != str(now.revision): status = "Not used: the terrain data changed since the bake"
+			else:
+				var baked_blend: Array = then.get("far_blend", [])
+				var current_blend: Array = now.far_blend
+				for mip in range(top_mip, first - 1, -1):
+					var at := mip - first
+					if at >= baked_blend.size() or at >= current_blend.size() or absf(float(baked_blend[at]) - float(current_blend[at])) > _BAKE_BLEND_TOLERANCE: break
+					from = mip
+				if from < 0: status = "Not used: baked for another screen resolution (far UV blend)"
+				elif from > first: status = "In use from mip %d (finer mips were baked for another screen resolution)" % from
+				else: status = "In use from mip %d" % from
+	stats.baked_status = status
+	stats.baked_pages = baked_pages.page_count() if baked_pages != null else 0
+	if from == _bake_from: return
+	# Pages of mips no longer used are filled again.
+	for key: Vector3i in _from_bake.keys():
+		if from < 0 or key.z < from:
+			_from_bake.erase(key)
+			_dirty[key] = true
+	_bake_from = from
+
+
+## Baking: reads the blocks of the resident pages among [param keys] from the compressed
+## atlases, on the render thread. [param result], a Dictionary holding a "mutex", gets "pages"
+## (key -> [albedo blocks, normal blocks]) and "done" under that mutex.
+func read_pages(keys: Array[Vector3i], result: Dictionary) -> void:
+	var items := []
+	for key in keys:
+		if not _resident.has(key): continue
+		var item := _work_item(key, _resident[key])
+		items.append([key, item[2], item[3]])
+	RenderingServer.call_on_render_thread(_render_read.bind(items, _slot_size, resolution, result))
+
+
+## The pages of this cache that cover [param pages] of a cache with the same layout (the
+## surface cache's requested_pages): a page within [param near_radius] metres of [param camera]
+## (terrain-local) itself, or its ancestor at min_mip; a page further away its ancestor at
+## [param far_mip], the finest mip far pages need, or itself when it is coarser. Under pool
+## pressure the far pages go coarser.
+func pages_covering(pages: Array[Vector3i], camera: Vector3, near_radius: float, far_mip := 0) -> Array[Vector3i]:
+	var result: Array[Vector3i] = []
+	var seen := {}
+	var far := ceili(pressure_bias)
+	var eye := Vector2(camera.x, camera.z)
+	var lowest := mini(min_mip, top_mip)
+	for key: Vector3i in pages:
+		if key.z > top_mip: continue
+		var rect := page_rect(key)
+		var target := maxi(key.z, lowest)
+		# Beyond the radius nothing reads relief, and the base height needs no more cells than
+		# the terrain's height lattice has (far_mip).
+		if eye.clamp(rect.position, rect.end).distance_to(eye) > near_radius: target = maxi(key.z + far, far_mip)
+		target = clampi(target, maxi(key.z, lowest), top_mip)
+		var shift := target - key.z
+		var covering := Vector3i(((key.x + (_origin0.x >> key.z)) >> shift) - (_origin0.x >> target), ((key.y + (_origin0.y >> key.z)) >> shift) - (_origin0.y >> target), target)
+		if seen.has(covering): continue
+		seen[covering] = true
+		result.append(covering)
+	return result
 
 
 ## Sets the terrain-local base height range ([param minimum], [param maximum]) the height atlas
@@ -549,7 +906,7 @@ func set_height_range(minimum: float, maximum: float) -> void:
 	if low == height_min and high - low == height_range: return
 	height_min = low
 	height_range = high - low
-	invalidate()
+	if content == Content.HEIGHTS: invalidate()
 
 
 ## Decoding of the height atlas's base height: x the height at t = 0, y the range.
@@ -573,6 +930,7 @@ func _drop_all() -> void:
 	_slot_filled_msec.resize(pool_pages)
 	_slot_filled_msec.fill(0)
 	_refreshing.clear()
+	_from_bake.clear()
 	_free.clear()
 	for slot in range(pool_pages - 1, -1, -1): _free.append(slot)
 
@@ -585,6 +943,12 @@ func lookup_params() -> Vector4:
 
 func lookup_layout() -> Vector4i:
 	return Vector4i(_origin0.x, _origin0.y, _size0, _slots_per_side)
+
+
+## The page mip that mip 0 of the page table holds: the table has no mips finer than min_mip
+## (most of its size), so a reader fetches page mip m at table mip m - table_first_mip().
+func table_first_mip() -> int:
+	return mini(min_mip, top_mip)
 
 
 ## Cell edge (m) of a mip.
@@ -650,6 +1014,23 @@ func mark_material_dirty() -> void:
 	_parameter_dirty = true
 
 
+## Largest number of floats the custom fragment parameters of all materials may take together.
+const HOOK_VALUES := 128
+
+## The materials' custom fragment code for the fill: [param code] is GLSL defining
+## bool strata_material_has_hook(int) and void strata_material_hook(int, inout StrataSurface,
+## in StrataContext) (see shaders/terrain_material_hooks.gdshaderinc), reading its parameters
+## from hook_values[], which [param values] fills. Empty: no material has code. Code that does
+## not compile as GLSL 450 is reported once and left out of the cache.
+func set_material_hooks(code: String, values: PackedFloat32Array) -> void:
+	if code != _hook_code:
+		_hook_code = code
+		_refill = true
+	if values != _hook_values:
+		_hook_values = values
+		_parameter_dirty = true
+
+
 # ─────────────────────────────────────────────
 # Main thread
 # ─────────────────────────────────────────────
@@ -702,7 +1083,7 @@ func _refresh_writer_pages(writers: Node) -> void:
 			_refresh_pass_start = _frame
 		if _slot_key[slot] == null or _slot_used[slot] <= _frame - _on_screen_frames: continue
 		var key: Vector3i = _slot_key[slot]
-		if _awaiting.has(key) or _asked.has(key): continue
+		if _awaiting.has(key) or _asked.has(key) or _from_bake.has(key): continue
 		if not writers.call("queue_rect", key.z, _slot_cells(key)): continue
 		_awaiting[key] = _frame
 		_asked[key] = _frame
@@ -760,6 +1141,7 @@ func _acquire_slot(key: Vector3i, updates: Array) -> int:
 		var old: Vector3i = _slot_key[slot]
 		_resident.erase(old)
 		_dirty.erase(old)
+		_from_bake.erase(old)
 		updates.append([old.z, Vector2i(old.x, old.y), 0.0])
 	if not _resident.has(key):
 		_resident[key] = slot
@@ -808,6 +1190,8 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 	if _parameter_dirty:
 		_parameter_dirty = false
 		_gather_material(material)
+	if content == Content.HEIGHTS:
+		defines += "#define STRATA_FILL_HEIGHTS\n"
 	if filter_relief:
 		defines += "#define STRATA_RELIEF_CELL_SIZE fill.texel\n"
 	if defines != _defines:
@@ -816,18 +1200,23 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 	if _refill:
 		_refill = false
 		invalidate()
+	_update_bake_state()
 	_frame += 1
 	var wanted: Array[Vector3i] = []
 	wanted.append_array(_pinned)
+	wanted.append_array(_held)
 	if feedback_active:
+		if _has_external:
+			wanted.append_array(_external)
 		for raw in feedback_keys:
 			var key := request_page(raw)
 			var side := maxi(_size0 >> key.z, 1)
-			if key.z <= top_mip and key.x < side and key.y < side: wanted.append(key)
-		if relief_mip >= 0 and relief_mip <= top_mip and relief_radius > 0.0:
-			_append_square(wanted, relief_mip, camera, relief_radius)
+			if key.z >= min_mip and key.z <= top_mip and key.x < side and key.y < side: wanted.append(key)
 	else:
-		for mip in top_mip + 1: _append_square(wanted, mip, camera, ring_cells * level_texel(mip))
+		for mip in range(min_mip, top_mip + 1): _append_square(wanted, mip, camera, ring_cells * level_texel(mip))
+	if content == Content.HEIGHTS and relief_mip >= 0 and relief_mip <= top_mip and relief_radius > 0.0:
+		_append_square(wanted, maxi(relief_mip, min_mip), camera, relief_radius)
+	requested_pages = wanted
 	stats.feedback_keys = feedback_keys.size()
 	feedback_keys = PackedInt32Array()
 	_on_screen_frames = _ON_SCREEN_FEEDBACK if feedback_active else _ON_SCREEN_SQUARES
@@ -851,7 +1240,10 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 	for key in wanted:
 		if _resident.has(key):
 			_slot_used[_resident[key]] = _frame
-			if _dirty.has(key): _asked[key] = _frame
+			if _dirty.has(key):
+				# A baked page is static (see baked_pages).
+				if _from_bake.has(key): _dirty.erase(key)
+				else: _asked[key] = _frame
 		else:
 			_asked[key] = _frame
 	# Coarse pages first (a lookup falls back to them while finer ones are missing), then the
@@ -867,6 +1259,24 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 	var work := []
 	var updates := []
 	var sets := {}
+	# Baked pages read since the last frame: copied into their slots as they are.
+	var loads := []
+	if baked_pages != null:
+		for entry: Array in baked_pages.take_ready():
+			var key: Vector3i = entry[0]
+			if (entry[1] as PackedByteArray).is_empty():
+				_bake_failed[key] = true
+				continue
+			if _bake_from < 0 or key.z < _bake_from or not _asked.has(key): continue
+			var slot := _acquire_slot(key, updates)
+			if slot < 0: continue
+			_dirty.erase(key)
+			_asked.erase(key)
+			_awaiting.erase(key)
+			_from_bake[key] = true
+			var item := _work_item(key, slot)
+			loads.append([item[2], item[3], entry[1], entry[2]])
+			_filled(key, slot)
 	if writers != null:
 		writers.call("drop_pages", func(level: int, cells: Rect2i) -> bool: return _awaiting.has(_key_of_slot_cells(level, cells.position)))
 		# Tiles drawn since they were dispatched: their pages are evaluated with them.
@@ -894,6 +1304,10 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 		if _awaiting.has(key) or not _asked.has(key): continue
 		scanned += 1
 		if scanned > _MAX_SCANNED: break
+		if _bake_from >= 0 and key.z >= _bake_from and not _bake_failed.has(key) and baked_pages.has_page(key):
+			# From disk, on a worker thread (take_ready() above).
+			baked_pages.request(key)
+			continue
 		if writers != null and writers.call("overlaps", key.z, _slot_cells(key)):
 			# With its writers, once the pass has drawn them.
 			if _awaiting.size() < _MAX_AWAITING and writers.call("queue_rect", key.z, _slot_cells(key)): _awaiting[key] = _frame
@@ -914,10 +1328,13 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 	stats.dispatches_last_frame = work.size()
 	stats.resident = _resident.size()
 	stats.requested = wanted.size()
-	stats.missing = missing.size() - work.size()
-	if not work.is_empty() or not updates.is_empty() or _textures_dirty or _table_dirty:
+	stats.missing = missing.size() - work.size() - loads.size()
+	stats.baked_loaded_last_frame = loads.size()
+	stats.baked_loaded = int(stats.get("baked_loaded", 0)) + loads.size()
+	stats.baked_resident = _from_bake.size()
+	if not work.is_empty() or not updates.is_empty() or not loads.is_empty() or _textures_dirty or _table_dirty:
 		_timestamp_frame += 1
-		var request := {"work": work, "updates": updates, "sets": sets, "maps": _maps.duplicate(), "bytes": _parameter_bytes, "defines": defines, "allocate": _textures_dirty, "allocate_table": _table_dirty, "layers": _layers, "resolution": resolution, "slot": _slot_size, "table_size": _size0, "mips": top_mip + 1, "texel": texel, "measure": measure_gpu, "stamp": _timestamp_frame, "height_decode": height_decode()}
+		var request := {"work": work, "updates": updates, "sets": sets, "maps": _maps.duplicate(), "bytes": _parameter_bytes, "defines": defines, "hooks": _hook_code, "allocate": _textures_dirty, "allocate_table": _table_dirty, "layers": _layers, "resolution": resolution, "slot": _slot_size, "table_size": maxi(_size0 >> table_first_mip(), 1), "mips": top_mip + 1 - table_first_mip(), "table_first": table_first_mip(), "texel": texel, "measure": measure_gpu, "stamp": _timestamp_frame, "height_decode": height_decode(), "compressed": compressed, "loads": loads}
 		_textures_dirty = false
 		_table_dirty = false
 		RenderingServer.call_on_render_thread(_render_update.bind(request))
@@ -937,10 +1354,14 @@ func publish(terrain_transform: Transform3D, camera: Vector3, displacement_radiu
 	_globals_owner = true
 	# Only changed values are sent: setting a global (a texture above all) dirties every
 	# material that reads it.
+	if content == Content.HEIGHTS:
+		_set_global("strata_cache_height_table", page_table_texture)
+		_set_global("strata_cache_height", height_texture)
+		_set_global("strata_cache_height_layout", Vector4i(_slots_per_side, table_first_mip(), 0, 0))
+		return
 	_set_global("strata_cache_page_table", page_table_texture)
 	_set_global("strata_cache_albedo", albedo_texture)
 	_set_global("strata_cache_normal", normal_texture)
-	_set_global("strata_cache_height", height_texture)
 	_set_global("strata_cache_params", lookup_params())
 	_set_global("strata_cache_layout", lookup_layout())
 	_set_global("strata_cache_camera", Vector4(camera.x, camera.y, camera.z, maxf(displacement_radius, 0.0)))
@@ -959,14 +1380,17 @@ func _set_global(name: String, value: Variant) -> void:
 func unpublish() -> void:
 	if not _globals_owner or not _globals_ready(): return
 	_globals_owner = false
-	_set_global("strata_cache_surface", Vector4.ZERO)
 	# Clear global RD texture slots back to Godot's typed defaults before release() clears
 	# texture_rd_rid on the Texture2DArrayRD/Texture2DRD wrappers (otherwise Godot 4.8 logs
 	# expected: 2DArray / actual: 2D errors and can crash during teardown).
+	if content == Content.HEIGHTS:
+		_set_global("strata_cache_height_table", null)
+		_set_global("strata_cache_height", null)
+		return
+	_set_global("strata_cache_surface", Vector4.ZERO)
 	_set_global("strata_cache_page_table", null)
 	_set_global("strata_cache_albedo", null)
 	_set_global("strata_cache_normal", null)
-	_set_global("strata_cache_height", null)
 
 
 ## The global parameters exist when the project settings declare them with their current types
@@ -991,7 +1415,10 @@ func release() -> void:
 	_table_sets = []; _table_views = []; _table_pipeline = RID(); _table_shader = RID(); _table = RID()
 	_table_dirty = true
 	# Dependents first: the uniform set, then the pipeline before its shader.
-	var rids: Array[RID] = [_uniform_set, _pipeline, _shader, _params]
+	var rids: Array[RID] = [_uniform_set, _encode_set, _pipeline, _shader, _params, _encode_pipeline, _encode_shader]
+	rids.append_array(_scratch)
+	rids.append_array(_blocks)
+	_scratch = []; _blocks = []; _encode_set = RID(); _encode_pipeline = RID(); _encode_shader = RID()
 	# Writer tile sets are freed with the shader they were made for.
 	_writer_sets = {}
 	_writer_fallback_set = RID()
@@ -1008,7 +1435,7 @@ func release() -> void:
 	if table_rids.any(func(rid: RID) -> bool: return rid.is_valid()):
 		RenderingServer.call_on_render_thread(_free_table.bind(table_rids, page_table_texture))
 	if rids.any(func(rid: RID) -> bool: return rid.is_valid()):
-		RenderingServer.call_on_render_thread(_free_rids.bind(rids, [albedo_texture, normal_texture, height_texture, cover_texture]))
+		RenderingServer.call_on_render_thread(_free_rids.bind(rids, [albedo_texture, normal_texture, height_texture]))
 
 
 func _parameter(material: ShaderMaterial, name: String) -> Variant:
@@ -1022,7 +1449,7 @@ func _parameter(material: ShaderMaterial, name: String) -> Variant:
 ## refill of every page when anything the cache depends on changed.
 func _gather_material(material: ShaderMaterial) -> void:
 	var bytes := PackedByteArray()
-	bytes.resize((_MATERIAL_ARRAYS.size() * 32 + 64) * 4)
+	bytes.resize((_MATERIAL_ARRAYS.size() * 32 + 64 + HOOK_VALUES) * 4)
 	var offset := 0
 	for name: String in _MATERIAL_ARRAYS:
 		var values: Variant = _parameter(material, name)
@@ -1049,6 +1476,7 @@ func _gather_material(material: ShaderMaterial) -> void:
 			bytes.encode_s32(int_base + slot * 4, vector.x); bytes.encode_s32(int_base + slot * 4 + 4, vector.y)
 		else:
 			bytes.encode_s32(int_base + slot * 4, int(value) if value != null else 0)
+	for i in mini(_hook_values.size(), HOOK_VALUES): bytes.encode_float(int_base + 128 + i * 4, _hook_values[i])
 	var maps := {}
 	var identity := PackedStringArray()
 	for name: String in ["color_maps", "normal_maps", "ormh_maps"]:
@@ -1084,15 +1512,18 @@ func _gather_material(material: ShaderMaterial) -> void:
 func _render_update(request: Dictionary) -> void:
 	var rd := RenderingServer.get_rendering_device()
 	if rd == null: return
+	var compress := bool(request.get("compressed", false))
 	if request.allocate or _textures.is_empty():
-		_allocate(rd, int(request.layers), int(request.resolution))
+		if not _allocate(rd, int(request.layers), int(request.resolution), int(request.slot), compress): return
 	if request.allocate_table or not _table.is_valid():
 		_allocate_table(rd, int(request.table_size), int(request.mips))
 	var work: Array = request.work
 	var updates: Array = request.updates
+	var loads: Array = request.get("loads", [])
+	if not loads.is_empty() and compress and _blocks.size() == 2: _upload_baked(rd, loads, int(request.slot))
 	if work.is_empty() and updates.is_empty(): return
 	if not work.is_empty():
-		if not _ensure_pipeline(rd, String(request.defines)): return
+		if not _ensure_pipeline(rd, String(request.defines), String(request.hooks)): return
 		var params_size := (request.bytes as PackedByteArray).size()
 		if _params.is_valid() and _params_size != params_size:
 			rd.free_rid(_params)
@@ -1112,45 +1543,55 @@ func _render_update(request: Dictionary) -> void:
 			var set_rid := _writer_set(rd, index, request.sets[index])
 			if set_rid.is_valid(): writer_sets[index] = set_rid
 		var fallback := _writer_fallback(rd)
-		var list := rd.compute_list_begin()
-		rd.compute_list_bind_compute_pipeline(list, _pipeline)
-		rd.compute_list_bind_uniform_set(list, _uniform_set, 0)
-		var bound := RID()
 		var stamp := "StrataSurfaceCache fill %d" % int(request.get("stamp", 0))
 		if bool(request.get("measure", false)): rd.capture_timestamp(stamp + " begin")
 		var slot := int(request.slot)
 		var height_decode: Vector2 = request.height_decode
-		for item: Array in work:
-			var mip := int(item[0])
-			var first: Vector2i = item[1]
-			var store: Vector2i = item[3]
-			var writer_set: RID = writer_sets.get(int(item[4]), RID()) if item.size() > 4 else RID()
-			var set_rid := writer_set if writer_set.is_valid() else fallback
-			if set_rid != bound:
-				rd.compute_list_bind_uniform_set(list, set_rid, 1)
-				bound = set_rid
-			var push := PackedByteArray()
-			push.resize(64)
-			push.encode_s32(0, first.x); push.encode_s32(4, first.y)
-			push.encode_s32(8, slot); push.encode_s32(12, slot)
-			push.encode_s32(16, mip); push.encode_s32(20, int(item[2]))
-			push.encode_float(24, float(request.texel) * float(1 << mip)); push.encode_s32(28, 1 if writer_set.is_valid() else 0)
-			if writer_set.is_valid():
-				var tile_origin: Vector2i = item[5]
-				push.encode_s32(32, tile_origin.x); push.encode_s32(36, tile_origin.y)
-				push.encode_s32(40, int(item[6]))
-			push.encode_s32(48, store.x); push.encode_s32(52, store.y)
-			push.encode_float(56, height_decode.x); push.encode_float(60, height_decode.y)
-			rd.compute_list_set_push_constant(list, push, push.size())
-			rd.compute_list_dispatch(list, ceili(slot / 8.0), ceili(slot / 8.0), 1)
-		rd.compute_list_end()
+		# Compressed atlases: the fills of a pass write a scratch layer each, the encoder packs
+		# every layer's blocks, and the block texels are copied into the pages' slots.
+		var per_pass := SCRATCH_LAYERS if compress else work.size()
+		var start := 0
+		while start < work.size():
+			var count := mini(per_pass, work.size() - start)
+			var list := rd.compute_list_begin()
+			rd.compute_list_bind_compute_pipeline(list, _pipeline)
+			rd.compute_list_bind_uniform_set(list, _uniform_set, 0)
+			var bound := RID()
+			for i in count:
+				var item: Array = work[start + i]
+				var mip := int(item[0])
+				var first: Vector2i = item[1]
+				var store: Vector2i = item[3]
+				var writer_set: RID = writer_sets.get(int(item[4]), RID()) if item.size() > 4 else RID()
+				var set_rid := writer_set if writer_set.is_valid() else fallback
+				if set_rid != bound:
+					rd.compute_list_bind_uniform_set(list, set_rid, 1)
+					bound = set_rid
+				var push := PackedByteArray()
+				push.resize(64)
+				push.encode_s32(0, first.x); push.encode_s32(4, first.y)
+				push.encode_s32(8, slot); push.encode_s32(12, slot)
+				push.encode_s32(16, mip); push.encode_s32(20, int(item[2]))
+				push.encode_float(24, float(request.texel) * float(1 << mip)); push.encode_s32(28, 1 if writer_set.is_valid() else 0)
+				if writer_set.is_valid():
+					var tile_origin: Vector2i = item[5]
+					push.encode_s32(32, tile_origin.x); push.encode_s32(36, tile_origin.y)
+					push.encode_s32(40, int(item[6]))
+				push.encode_s32(44, i if compress else -1)
+				push.encode_s32(48, store.x); push.encode_s32(52, store.y)
+				push.encode_float(56, height_decode.x); push.encode_float(60, height_decode.y)
+				rd.compute_list_set_push_constant(list, push, push.size())
+				rd.compute_list_dispatch(list, ceili(slot / 8.0), ceili(slot / 8.0), 1)
+			rd.compute_list_end()
+			if compress and not _encode_and_copy(rd, work, start, count, slot): return
+			start += count
 		if bool(request.get("measure", false)): rd.capture_timestamp(stamp + " end")
 	if updates.is_empty() or not _table_pipeline.is_valid(): return
 	var table_list := rd.compute_list_begin()
 	rd.compute_list_bind_compute_pipeline(table_list, _table_pipeline)
 	for entry: Array in updates:
-		var mip := int(entry[0])
-		if mip >= _table_sets.size(): continue
+		var mip := int(entry[0]) - int(request.get("table_first", 0))
+		if mip < 0 or mip >= _table_sets.size(): continue
 		var at: Vector2i = entry[1]
 		var push := PackedByteArray()
 		push.resize(16)
@@ -1207,31 +1648,147 @@ func _texture_set(rd: RenderingDevice, texture: RID) -> RID:
 	return rd.uniform_set_create([uniform], _shader, 1)
 
 
-## The atlases: [param layer_count] layers of [param cells]² texels.
-func _allocate(rd: RenderingDevice, layer_count: int, cells: int) -> void:
+## Packs the first [param count] scratch layers into blocks and copies them into the slots of
+## work[start ...]. False (and compression given up, see _compression_failed) when the device
+## refuses the copy.
+func _encode_and_copy(rd: RenderingDevice, work: Array, start: int, count: int, slot: int) -> bool:
+	var blocks := slot / 4
+	var list := rd.compute_list_begin()
+	rd.compute_list_bind_compute_pipeline(list, _encode_pipeline)
+	rd.compute_list_bind_uniform_set(list, _encode_set, 0)
+	var push := PackedByteArray()
+	push.resize(16)
+	push.encode_s32(0, blocks)
+	rd.compute_list_set_push_constant(list, push, push.size())
+	rd.compute_list_dispatch(list, ceili(blocks / 8.0), ceili(blocks / 8.0), count)
+	rd.compute_list_end()
+	for i in count:
+		var item: Array = work[start + i]
+		var store: Vector2i = item[3]
+		for atlas in 2:
+			# Sizes are in texels of the source: one per block.
+			var error := rd.texture_copy(_blocks[atlas], _textures[atlas], Vector3.ZERO, Vector3(store.x, store.y, 0), Vector3(blocks, blocks, 1), 0, 0, i, int(item[2]))
+			if error != OK:
+				push_warning("StrataSurfaceCache: the device cannot copy into block-compressed atlases (error %d); using uncompressed atlases" % error)
+				_compression_failed = true
+				return false
+	return true
+
+
+## Copies baked pages ([layer, slot origin in cells, albedo blocks, normal blocks] each) into
+## their slots, through the encoder's block texels like an encoded page.
+func _upload_baked(rd: RenderingDevice, loads: Array, slot: int) -> void:
+	var blocks := slot / 4
+	var start := 0
+	while start < loads.size():
+		var count := mini(SCRATCH_LAYERS, loads.size() - start)
+		for i in count:
+			var item: Array = loads[start + i]
+			for atlas in 2: rd.texture_update(_blocks[atlas], i, item[2 + atlas])
+		for i in count:
+			var item: Array = loads[start + i]
+			var store: Vector2i = item[1]
+			for atlas in 2:
+				rd.texture_copy(_blocks[atlas], _textures[atlas], Vector3.ZERO, Vector3(store.x, store.y, 0), Vector3(blocks, blocks, 1), 0, 0, i, int(item[0]))
+		start += count
+
+
+## Reads pages back from the compressed atlases (read_pages()): [key, layer, slot origin] each.
+func _render_read(items: Array, slot: int, cells: int, result: Dictionary) -> void:
+	var rd := RenderingServer.get_rendering_device()
+	var pages := {}
+	if rd != null and _textures.size() == 2:
+		var blocks := slot / 4
+		var row_bytes := cells / 4 * 16
+		var layers := {}
+		for item: Array in items:
+			var layer := int(item[1])
+			if not layers.has(layer): layers[layer] = [rd.texture_get_data(_textures[0], layer), rd.texture_get_data(_textures[1], layer)]
+			var store: Vector2i = item[2]
+			var page := []
+			for atlas in 2:
+				var data: PackedByteArray = layers[layer][atlas]
+				var bytes := PackedByteArray()
+				for row in blocks:
+					var from := (store.y / 4 + row) * row_bytes + store.x / 4 * 16
+					bytes.append_array(data.slice(from, from + blocks * 16))
+				page.append(bytes)
+			pages[item[0]] = page
+	(result.mutex as Mutex).lock()
+	result.pages = pages
+	result.done = true
+	(result.mutex as Mutex).unlock()
+
+
+## The atlases: [param layer_count] layers of [param cells]² texels, block compressed with
+## [param compress] (then also the scratch textures of [param slot]² cells and the encoder).
+## False when compression was asked for and is not available: the main thread lays the pool
+## out again without it.
+func _allocate(rd: RenderingDevice, layer_count: int, cells: int, slot: int, compress: bool) -> bool:
 	_uniform_set = RID()
 	_uniform_key = ""
-	var wrappers := [albedo_texture, normal_texture, height_texture, cover_texture]
+	var sampled := RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
+	var written := sampled | RenderingDevice.TEXTURE_USAGE_STORAGE_BIT
+	var copied := sampled | RenderingDevice.TEXTURE_USAGE_CAN_COPY_TO_BIT
+	if compress:
+		var supported := rd.texture_is_format_supported_for_usage(RenderingDevice.DATA_FORMAT_BC3_UNORM_BLOCK, copied) and rd.texture_is_format_supported_for_usage(RenderingDevice.DATA_FORMAT_BC5_UNORM_BLOCK, copied) and rd.texture_is_format_supported_for_usage(RenderingDevice.DATA_FORMAT_R32G32B32A32_UINT, written)
+		if supported and not _encode_pipeline.is_valid():
+			var source := RDShaderSource.new()
+			source.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+			source.source_compute = _ENCODE_GLSL
+			var spirv := rd.shader_compile_spirv_from_source(source)
+			if not spirv.compile_error_compute.is_empty():
+				push_error("StrataSurfaceCache: block encoder shader: " + spirv.compile_error_compute)
+				supported = false
+			else:
+				_encode_shader = rd.shader_create_from_spirv(spirv, "StrataSurfaceCacheEncode")
+				_encode_pipeline = rd.compute_pipeline_create(_encode_shader)
+		if not supported:
+			if not _compression_failed: push_warning("StrataSurfaceCache: block-compressed atlases are not available on this device; using uncompressed atlases")
+			_compression_failed = true
+			return false
+	var wrappers := [height_texture] if content == Content.HEIGHTS else [albedo_texture, normal_texture]
 	# The wrappers keep their rendering-server texture (materials hold its RID) and swap what it
 	# shows when reassigned below, which may already free the old RenderingDevice textures:
 	# only those still valid afterwards are freed here.
 	var old_textures := _textures
-	_textures = []
-	var formats := [RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, RenderingDevice.DATA_FORMAT_R16G16_UNORM, RenderingDevice.DATA_FORMAT_R8_UNORM]
-	var layers := [layer_count, layer_count, layer_count, layer_count]
-	for i in 4:
-		var format := RDTextureFormat.new()
-		format.format = formats[i]
-		format.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
-		format.width = cells
-		format.height = cells
-		format.array_layers = layers[i]
-		format.usage_bits = RenderingDevice.TEXTURE_USAGE_SAMPLING_BIT | RenderingDevice.TEXTURE_USAGE_STORAGE_BIT | RenderingDevice.TEXTURE_USAGE_CAN_COPY_FROM_BIT | RenderingDevice.TEXTURE_USAGE_CAN_UPDATE_BIT
-		var rid := rd.texture_create(format, RDTextureView.new(), [])
+	old_textures.append_array(_scratch)
+	old_textures.append_array(_blocks)
+	_textures = []; _scratch = []; _blocks = []
+	if _encode_set.is_valid() and rd.uniform_set_is_valid(_encode_set): rd.free_rid(_encode_set)
+	_encode_set = RID()
+	var formats := [RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, RenderingDevice.DATA_FORMAT_R16G16_UNORM]
+	if compress: formats = [RenderingDevice.DATA_FORMAT_BC3_UNORM_BLOCK, RenderingDevice.DATA_FORMAT_BC5_UNORM_BLOCK]
+	if content == Content.HEIGHTS: formats = [RenderingDevice.DATA_FORMAT_R16G16_UNORM]
+	for i in formats.size():
+		var rid := _array_texture(rd, formats[i], cells, layer_count, copied if compress else written)
 		_textures.append(rid)
 		(wrappers[i] as Texture2DArrayRD).texture_rd_rid = rid
+	if compress:
+		_scratch = [_array_texture(rd, RenderingDevice.DATA_FORMAT_R8G8B8A8_UNORM, slot, SCRATCH_LAYERS, written), _array_texture(rd, RenderingDevice.DATA_FORMAT_R16G16_UNORM, slot, SCRATCH_LAYERS, written)]
+		for i in 2: _blocks.append(_array_texture(rd, RenderingDevice.DATA_FORMAT_R32G32B32A32_UINT, slot / 4, SCRATCH_LAYERS, written))
+		var uniforms: Array[RDUniform] = []
+		for rid: RID in [_scratch[0], _scratch[1], _blocks[0], _blocks[1]]:
+			var image := RDUniform.new()
+			image.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
+			image.binding = uniforms.size()
+			image.add_id(rid)
+			uniforms.append(image)
+		_encode_set = rd.uniform_set_create(uniforms, _encode_shader, 0)
 	for rid: RID in old_textures:
 		if rid.is_valid() and rd.texture_is_valid(rid): rd.free_rid(rid)
+	return true
+
+
+func _array_texture(rd: RenderingDevice, data_format: int, size: int, layer_count: int, usage: int) -> RID:
+	var format := RDTextureFormat.new()
+	format.format = data_format
+	format.texture_type = RenderingDevice.TEXTURE_TYPE_2D_ARRAY
+	format.width = size
+	format.height = size
+	format.array_layers = layer_count
+	format.usage_bits = usage
+	return rd.texture_create(format, RDTextureView.new(), [])
 
 
 func _allocate_table(rd: RenderingDevice, size: int, mips: int) -> void:
@@ -1273,26 +1830,22 @@ func _allocate_table(rd: RenderingDevice, size: int, mips: int) -> void:
 	if old.is_valid() and rd.texture_is_valid(old): rd.free_rid(old)
 
 
-func _ensure_pipeline(rd: RenderingDevice, defines: String) -> bool:
-	if _shader_key == defines and _pipeline.is_valid(): return true
+func _ensure_pipeline(rd: RenderingDevice, defines: String, hooks: String) -> bool:
+	if hooks == _hooks_rejected: hooks = ""
+	var key := defines + "\n// hooks\n" + hooks
+	if _shader_key == key and _pipeline.is_valid(): return true
 	if _shader.is_valid(): rd.free_rid(_shader)
 	_shader = RID(); _pipeline = RID(); _uniform_set = RID(); _uniform_key = ""
 	# Sets made for the old shader went with it.
 	_writer_sets = {}; _writer_fallback_set = RID()
-	_shader_key = defines
-	var code := "#version 450\n" + defines + _GLSL_PRELUDE
-	for name: String in _INCLUDES:
-		var include := load(_SHADER_DIR + name + ".gdshaderinc") as ShaderInclude
-		if include == null:
-			push_error("StrataSurfaceCache: missing shader include %s" % name)
-			_failed = true
-			return false
-		code += "\n// ---- %s ----\n" % name + include.code
-	code += _GLSL_MAIN.replace("%RELIEF_RANGE%", "%.3f" % RELIEF_RANGE)
-	var source := RDShaderSource.new()
-	source.language = RenderingDevice.SHADER_LANGUAGE_GLSL
-	source.source_compute = code
-	var spirv := rd.shader_compile_spirv_from_source(source)
+	_shader_key = key
+	var spirv := _compile_fill(rd, defines, hooks)
+	if spirv != null and not spirv.compile_error_compute.is_empty() and not hooks.is_empty():
+		push_warning("StrataSurfaceCache: the materials' custom_fragment_code does not compile for the cache fill (GLSL 450, no fragment built-ins), so the cache holds the materials without it: " + spirv.compile_error_compute)
+		_hooks_rejected = hooks
+		_shader_key = defines + "\n// hooks\n"
+		spirv = _compile_fill(rd, defines, "")
+	if spirv == null: return false
 	if not spirv.compile_error_compute.is_empty():
 		push_error("StrataSurfaceCache: compute shader: " + spirv.compile_error_compute)
 		_failed = true
@@ -1300,6 +1853,27 @@ func _ensure_pipeline(rd: RenderingDevice, defines: String) -> bool:
 	_shader = rd.shader_create_from_spirv(spirv, "StrataSurfaceCache")
 	_pipeline = rd.compute_pipeline_create(_shader)
 	return _pipeline.is_valid()
+
+
+## The fill's compute shader: the terrain shader includes spliced into GLSL, with the materials'
+## custom fragment code ([param hooks], or "") in front of the material evaluation.
+func _compile_fill(rd: RenderingDevice, defines: String, hooks: String) -> RDShaderSPIRV:
+	var code := "#version 450\n" + defines + ("#define STRATA_MATERIAL_HOOKS\n" if not hooks.is_empty() else "") + _GLSL_PRELUDE
+	var names: Array = _INCLUDES.duplicate()
+	if not hooks.is_empty(): names.insert(names.find("terrain_surface_core"), "terrain_material_hooks")
+	for name: String in names:
+		var include := load(_SHADER_DIR + name + ".gdshaderinc") as ShaderInclude
+		if include == null:
+			push_error("StrataSurfaceCache: missing shader include %s" % name)
+			_failed = true
+			return null
+		code += "\n// ---- %s ----\n" % name + include.code
+		if name == "terrain_material_hooks": code += "\n" + hooks + "\n"
+	code += _GLSL_MAIN.replace("%RELIEF_RANGE%", "%.3f" % RELIEF_RANGE)
+	var source := RDShaderSource.new()
+	source.language = RenderingDevice.SHADER_LANGUAGE_GLSL
+	source.source_compute = code
+	return rd.shader_compile_spirv_from_source(source)
 
 
 func _ensure_samplers(rd: RenderingDevice, pixel: bool) -> void:
@@ -1358,7 +1932,9 @@ func _ensure_uniform_set(rd: RenderingDevice, maps: Dictionary) -> bool:
 			rd_rid = _fallback_texture(rd, String(entry[0]).ends_with("_regions"))
 		resolved[entry[0]] = rd_rid
 		key.append(str(rd_rid.get_id()))
-	for rid: RID in _textures: key.append(str(rid.get_id()))
+	# The fill writes albedo and normal to the scratch textures of compressed atlases.
+	var targets: Array[RID] = _scratch if _scratch.size() == 2 else _textures
+	for rid: RID in targets: key.append(str(rid.get_id()))
 	key.append(str(_params.get_id()))
 	key.append(_sampler_key)
 	var joined := ",".join(key)
@@ -1389,7 +1965,7 @@ func _ensure_uniform_set(rd: RenderingDevice, maps: Dictionary) -> bool:
 	buffer.add_id(_params)
 	uniforms.append(buffer)
 	binding += 1
-	for rid: RID in _textures:
+	for rid: RID in targets:
 		var image := RDUniform.new()
 		image.uniform_type = RenderingDevice.UNIFORM_TYPE_IMAGE
 		image.binding = binding
@@ -1422,8 +1998,10 @@ static func _free_rids(rids: Array[RID], wrappers: Array) -> void:
 	var rd := RenderingServer.get_rendering_device()
 	if rd == null: return
 	for wrapper: Texture2DArrayRD in wrappers: wrapper.texture_rd_rid = RID()
-	# The uniform set may already be gone with a texture it used (freed by a reallocation).
-	if rids[0].is_valid() and not rd.uniform_set_is_valid(rids[0]): rids[0] = RID()
+	# The uniform sets (the first two) may already be gone with a texture they used (freed by a
+	# reallocation).
+	for i in 2:
+		if rids[i].is_valid() and not rd.uniform_set_is_valid(rids[i]): rids[i] = RID()
 	for rid: RID in rids:
 		if rid.is_valid(): rd.free_rid(rid)
 

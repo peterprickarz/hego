@@ -138,10 +138,10 @@ you paint or cook like any other.
      displacement.
    - `uv_scale`: texture repeats per metre (0.25 repeats once every 4 m).
 
-   `projection` chooses the axes the textures are projected along: `TRIPLANAR` (default),
-   `BIPLANAR` (the two dominant axes per fragment, cheaper), `SIDES` (X and Z only, for cliffs,
-   never from above or below; a nearly flat surface uses a single side axis) or `TOP` (planar
-   along Y, for ground).
+   `projection` chooses the axes the textures are projected along: `BIPLANAR` (default, the
+   two dominant axes at each point), `SIDES` (X and Z only, for cliffs, never from above or
+   below; a nearly flat surface uses a single side axis) or `TOP` (planar along Y, for
+   ground). A material saved with the former `TRIPLANAR` projection loads as `BIPLANAR`.
 
    The remaining settings tune the look: `triplanar_sharpness`, `displacement_strength`,
    `height_blend_contrast` and `height_blend_bias` (let one material's peaks push through
@@ -210,7 +210,10 @@ where the material has half the weight, half of the rim shows. `s.albedo`, `s.no
 `s.roughness`, `s.metallic`, `s.ao` and `s.emission` can be changed; `c.view`,
 `c.position`, `c.weight` and the other fields listed in the
 [reference](reference.md#custom-material-shader-code) can be read. The code is saved with
-the material and works the same in the editor and in a baked runtime scene.
+the material and works the same in the editor and in a baked runtime scene. With the terrain
+shaded from the surface cache the code runs once per cache cell, looking straight down: a rim
+like this one is then fixed in the cache, and `s.metallic`, `s.ao` and `s.emission` are not
+kept (see the reference).
 
 If the code does not compile, Godot prints the shader error, Strata names the material in
 the output, and that material is drawn without its code while the others keep theirs.
@@ -254,8 +257,9 @@ its treatment with `cell_bombing_mode`: *Off* (plain tiling, no extra reads, for
 do not repeat visibly), *Offsets* (the default: offset and mirrored copies, which keep the
 texture's direction, as layered rock needs) or *Offsets and turns* (also 90° turns, for
 textures without a direction such as sand). Bombing costs about three times the texture reads
-of plain tiling. With surface cache shading the cache holds the bombed surface and directly
-shaded pixels use plain tiling, unless `cell_bombing_outside_cache` is on.
+of plain tiling. With surface cache shading the cache holds the bombed surface; the few pixels
+shaded directly (before the coarsest pages are filled) use plain tiling, unless
+`cell_bombing_outside_cache` is on.
 
 ## Bake
 

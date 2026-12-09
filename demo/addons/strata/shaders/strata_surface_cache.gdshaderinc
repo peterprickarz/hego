@@ -23,6 +23,8 @@ global uniform sampler2D strata_cache_page_table;
 global uniform sampler2DArray strata_cache_albedo;
 global uniform sampler2DArray strata_cache_normal;
 global uniform sampler2DArray strata_cache_height;
+global uniform sampler2D strata_cache_height_table;   // the height cache's page table
+global uniform ivec4 strata_cache_height_layout;      // its slots per atlas side, the finest mip it holds
 global uniform vec4 strata_cache_params;    // cell size of mip 0 (m), page size (cells), border (cells), top mip
 global uniform ivec4 strata_cache_layout;   // first page of mip 0 (xy), table size at mip 0, slots per atlas side
 global uniform vec4 strata_cache_camera;    // terrain-local camera position, displacement radius (0: none)
@@ -33,14 +35,15 @@ global uniform mat4 strata_cache_world_to_local;
 #define STRATA_VT_TABLE strata_cache_page_table
 #define STRATA_VT_PARAMS strata_cache_params
 #define STRATA_VT_LAYOUT strata_cache_layout
+#define STRATA_VT_HEIGHT_TABLE strata_cache_height_table
+#define STRATA_VT_HEIGHT_LAYOUT strata_cache_height_layout
 #include "res://addons/strata/shaders/strata_virtual_texture.gdshaderinc"
 
 struct StrataGround {
 	vec3 albedo;      // linear, after the terrain macro tint
-	float ao;         // material AO times the macro AO
+	float ao;         // 1: the cache holds no ambient occlusion
 	vec3 normal;      // unit world-space normal including the material normal maps
 	float roughness;
-	float metallic;
 	float specular;   // the terrain's specular level (StrataRenderSettings.terrain_specular)
 	float height;     // world Y of the rendered ground below the point (displacement included)
 	int level;        // mip read
@@ -68,15 +71,14 @@ vec3 strata_cache_srgb_to_linear(vec3 c) {
 	return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
 }
 
-vec3 strata_cache_octahedral_decode(vec2 encoded) {
-	vec2 e = encoded * 2.0 - 1.0;
-	vec3 n = vec3(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
-	if (n.y < 0.0) { n.xz = (vec2(1.0) - abs(n.zx)) * vec2(n.x >= 0.0 ? 1.0 : -1.0, n.z >= 0.0 ? 1.0 : -1.0); }
-	return normalize(n);
+// The terrain-local normal of a normal atlas texel (x and z; y is positive).
+vec3 strata_cache_normal_decode(vec2 encoded) {
+	vec2 xz = encoded * 2.0 - 1.0;
+	return normalize(vec3(xz.x, sqrt(max(1.0 - dot(xz, xz), 0.0)), xz.y));
 }
 
-// Albedo with AO and the normal texel at an atlas position: the cell holding it, or bilinear
-// between the four nearest cell centres when the terrain filters its cache.
+// Albedo with roughness (A) and the normal texel at an atlas position: the cell holding it, or
+// bilinear between the four nearest cell centres when the terrain filters its cache.
 void strata_cache_texels(vec3 atlas, out vec4 albedo, out vec4 normal_data) {
 	int layer = int(atlas.z);
 	if (strata_cache_sampling.y < 0.5) {
@@ -98,17 +100,20 @@ void strata_cache_texels(vec3 atlas, out vec4 albedo, out vec4 normal_data) {
 // False outside the terrain, in terrain holes, before a page holding the point is resident
 // and while the cache is disabled.
 bool strata_ground_sample(vec3 world_position, float footprint, out StrataGround ground) {
-	ground = StrataGround(vec3(0.0), 1.0, vec3(0.0, 1.0, 0.0), 1.0, 0.0, 0.5, -1.0e30, -1);
+	ground = StrataGround(vec3(0.0), 1.0, vec3(0.0, 1.0, 0.0), 1.0, 0.5, -1.0e30, -1);
 	vec3 at;
 	vec3 local = (strata_cache_world_to_local * vec4(world_position, 1.0)).xyz;
 	int level = strata_cache_find_level(local.xz, footprint, at);
 	if (level < 0) { return false; }
 	vec4 albedo; vec4 normal_data;
 	strata_cache_texels(at, albedo, normal_data);
-	// Heights sit at cell corners: bilinear between this cell's four corners.
-	ivec2 cell = ivec2(floor(at.xy));
-	vec2 f = at.xy - vec2(cell);
-	int base_layer = int(at.z);
+	// Heights sit at cell corners of the height cache's page (the finest resident one from the
+	// surface's mip upwards): bilinear between the cell's four corners.
+	vec3 height_at;
+	if (strata_vt_find_height(local.xz, level, height_at) < 0) { return false; }
+	ivec2 cell = ivec2(floor(height_at.xy));
+	vec2 f = height_at.xy - vec2(cell);
+	int base_layer = int(height_at.z);
 	vec2 decode = strata_cache_sampling.zw;
 	float h00 = texelFetch(strata_cache_height, ivec3(cell, base_layer), 0).r;
 	float h10 = texelFetch(strata_cache_height, ivec3(cell + ivec2(1, 0), base_layer), 0).r;
@@ -118,14 +123,14 @@ bool strata_ground_sample(vec3 world_position, float footprint, out StrataGround
 	h00 = strata_vt_base_height(h00, decode); h10 = strata_vt_base_height(h10, decode);
 	h01 = strata_vt_base_height(h01, decode); h11 = strata_vt_base_height(h11, decode);
 	float base = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
-	vec3 local_normal = strata_cache_octahedral_decode(normal_data.rg);
+	vec3 local_normal = strata_cache_normal_decode(normal_data.rg);
 	float radius = strata_cache_camera.w;
 	float offset = 0.0;
 	int relief_mip = int(strata_cache_surface.z);
 	if (radius > 0.0 && relief_mip >= 0) {
 		float fade = 1.0 - smoothstep(radius * 0.55, radius, distance(vec3(local.x, base, local.z), strata_cache_camera.xyz));
 		vec3 rat;
-		if (fade > 0.0 && strata_vt_locate(local.xz, relief_mip, rat)) {
+		if (fade > 0.0 && strata_vt_locate_height(local.xz, relief_mip, rat)) {
 			// As the terrain displaces its mesh: relief sampled at the displaced vertices (the
 			// relief mip's cell corners, one per displacement_vertex_spacing), interpolated
 			// between them, along the smooth terrain normal.
@@ -149,17 +154,16 @@ bool strata_ground_sample(vec3 world_position, float footprint, out StrataGround
 	vec3 local_ground = vec3(local.x, base + offset, local.z);
 	vec3 world_ground = transpose(to_local) * (local_ground - strata_cache_world_to_local[3].xyz);
 	ground.albedo = strata_cache_srgb_to_linear(albedo.rgb);
-	ground.ao = albedo.a;
+	ground.ao = 1.0;
 	ground.normal = normalize(transpose(to_local) * local_normal);
-	ground.roughness = normal_data.b;
-	ground.metallic = normal_data.a;
+	ground.roughness = albedo.a;
 	ground.specular = strata_cache_surface.y;
 	ground.height = world_ground.y;
 	ground.level = level;
 	return true;
 }
 
-// The ground's surface (albedo, AO, normal, roughness, metallic) at world_position's XZ, without
+// The ground's surface (albedo, normal, roughness) at world_position's XZ, without
 // its height. Fills those fields of ground and leaves the others; false where the cache holds
 // no data. For looking the material up elsewhere than below the point (e.g. folding a side
 // face out onto the ground) after strata_ground_sample() gave the height.
@@ -171,10 +175,9 @@ bool strata_ground_surface(vec3 world_position, float footprint, inout StrataGro
 	strata_cache_texels(at, albedo, normal_data);
 	mat3 to_local = mat3(strata_cache_world_to_local);
 	ground.albedo = strata_cache_srgb_to_linear(albedo.rgb);
-	ground.ao = albedo.a;
-	ground.normal = normalize(transpose(to_local) * strata_cache_octahedral_decode(normal_data.rg));
-	ground.roughness = normal_data.b;
-	ground.metallic = normal_data.a;
+	ground.ao = 1.0;
+	ground.normal = normalize(transpose(to_local) * strata_cache_normal_decode(normal_data.rg));
+	ground.roughness = albedo.a;
 	return true;
 }
 
