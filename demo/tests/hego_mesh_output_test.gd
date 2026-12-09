@@ -54,5 +54,15 @@ func _initialize() -> void:
 	check(HEGoMeshOutput.build_array_mesh({null: malformed}) == null, "out of bounds indices are rejected")
 	check(HEGoMeshOutput.build_array_mesh({null: surface_data(), "bad": {}}) == null, "a failed later surface rejects a partial mesh")
 	check(not HEGoMeshOutput.save_mesh_resource(null, "user://invalid.res").ok, "invalid meshes cannot overwrite resources")
+	# Scenes address a saved mesh by its UID; an overwrite from a command-line cook keeps it.
+	for extension in ["res", "tres"]:
+		var uid_path := "user://hego_mesh_uid_regression.%s" % extension
+		check(HEGoMeshOutput.save_mesh_resource(HEGoMeshOutput.build_array_mesh({null: surface_data()}), uid_path).ok, "UID fixture mesh saves (.%s)" % extension)
+		var uid := ResourceUID.create_id()
+		check(HEGoMeshOutput._restore_file_uid(uid_path, uid) and HEGoMeshOutput._file_uid(uid_path) == uid, "UID fixture file carries a known UID (.%s)" % extension)
+		check(HEGoMeshOutput.save_mesh_resource(HEGoMeshOutput.build_array_mesh({null: surface_data(8)}), uid_path).ok, "mesh overwrite succeeds over a file with a UID (.%s)" % extension)
+		check(HEGoMeshOutput._file_uid(uid_path) == uid, "mesh overwrite keeps the file's UID (.%s)" % extension)
+		check(not FileAccess.file_exists(uid_path + ".uidren"), "UID restore leaves no temporary file (.%s)" % extension)
+		DirAccess.remove_absolute(uid_path)
 	print("failures: ", failures)
 	quit(1 if failures else 0)
