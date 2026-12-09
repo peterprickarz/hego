@@ -209,8 +209,9 @@ static func route_fields(host: Node, fields: Array) -> Dictionary:
 ## Opt-in reload proof for a contribution cook. Call from cook_prepare after input rows are
 ## finalized, before any uploads. The supplied file must be the authoritative saved definition
 ## used by this cook (unsaved Session Sync networks cannot be proven by its file hash).
-## Explicit graphs, meshes and bounded Strata input rows are supported; unsupported inputs reject
-## this opt-in, while ordinary bridge publication remains available without reload receipts.
+## Explicit graphs, meshes, bounded Strata input rows and replacement-only Copia store rows
+## (settings copia_replacement_only) are supported; unsupported inputs reject this opt-in,
+## while ordinary bridge publication remains available without reload receipts.
 ## The current file path is runtime-only: portable receipts contain its content hash.
 static func prepare_cached_contribution(host: Node, cook: Dictionary, definition_path: String) -> Dictionary:
 	var proof := _reload_producer(host, definition_path)
@@ -260,6 +261,14 @@ static func _reload_producer(host: Node, definition_path: String) -> Dictionary:
 					# identity/path is not geometry and changes on an unchanged save/reload.
 					surfaces.append([arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_COLOR], arrays[Mesh.ARRAY_INDEX]])
 				descriptors.append({"path": String(path), "mesh": StrataContributions.content_digest([surfaces, HEGoInputNodes._material_attribs(node), node.global_transform])})
+			elif settings.get("copia_replacement_only", false) and _is_copia_store(node):
+				# Explicit output bookkeeping: this row supplies only cell names to clear,
+				# never placement geometry or terrain recipe data. Its own contents change
+				# when the result is written, so seal the binding rather than cell hashes.
+				# The saved HDA must use this input exclusively for replacement clears.
+				if not settings.get("copia_input", false) or settings.get("sets", []).is_empty() or not settings.get("points_of_sets", []).is_empty() or settings.has("rect") or not settings.get("exclude_sets", []).is_empty():
+					return {"ok": false, "message": "Replacement-only Copia proof requires explicit whole sets and no instance geometry."}
+				descriptors.append({"path": String(path), "replacement_store": node.get("data_directory"), "transform": node.global_transform, "sets": settings.sets})
 			else:
 				return {"ok": false, "message": "Reload proof input is missing or unsupported: " + String(path)}
 	var stable := signature(host).duplicate(true)
@@ -267,6 +276,12 @@ static func _reload_producer(host: Node, definition_path: String) -> Dictionary:
 	# commit_cook checks that preset separately; preparation guards graph/definition/rows.
 	stable.erase("parameters")
 	return {"ok": true, "producer": {"host": stable, "definition": definition, "inputs": descriptors, "terrain_inputs": terrain_inputs}}
+
+
+## A Copia store as HEGo's Copia input reads it: this addon does not depend on Copia, so the
+## store is recognised by its API (cell_points(), data_directory) rather than its class.
+static func _is_copia_store(node: Node) -> bool:
+	return node is Node3D and node.has_method(&"cell_points") and node.get(&"data_directory") is String
 
 
 static func _snapshot_digest(snapshot: Dictionary) -> String:

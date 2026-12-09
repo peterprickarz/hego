@@ -3,7 +3,7 @@ extends SceneTree
 ## Strata results are fabricated and published through HEGoStrataOutput.publish, the entry
 ## point the bridge's output handler hands a fetched cook to.
 ## About 3 seconds headless on the Windows workstation. Includes persisted reload proofs,
-## graph/mesh input races, corrupt-cache rejection and session dependency rebinding; no Houdini session.
+## graph/mesh/store input races, corrupt-cache rejection and session dependency rebinding; no Houdini session.
 ## Needs a project with addons/hego, addons/strata and addons/hego_strata;
 ## demo/tests/addon_split_runner.py stages one.
 
@@ -69,6 +69,46 @@ func mesh_reload_proofs() -> void:
 	scene.add_child(receiver)
 	check(HEGoStrataOutput.revalidate_cached_contribution(host, layer, definition).ok, "restoring identical explicit mesh input restores verification")
 	scene.free()
+
+
+## Artificial stand-in for a Copia store, reached by its API as HEGo-Strata reaches the real
+## one: this test runs in projects without the Copia addon.
+class StoreFixture extends Node3D:
+	var data_directory := "res://store_fixture"
+	func cell_points(_rect := Rect2(), _sets := PackedStringArray(), _exclude := PackedStringArray()) -> Dictionary:
+		return {}
+
+
+func replacement_store_proofs() -> void:
+	# A placeholder definition file and the store fixture check the contract without Houdini.
+	var definition := "user://replacement_store_proof.hda"
+	var file := FileAccess.open(definition, FileAccess.WRITE); file.store_string("replacement proof fixture"); file.close()
+	var scene := Node3D.new(); root.add_child(scene)
+	var store := StoreFixture.new(); store.name = "Store"; scene.add_child(store)
+	var host := HEGoNode3D.new(); host.name = "River"; host.asset_name = "Sop/replacement_proof_fixture"; scene.add_child(host)
+	var settings := {"copia_input": true, "copia_replacement_only": true, "sets": ["cleared"]}
+	host.input_stash = [{"inputs": ["../Store"], "settings": settings}]
+	var cook := {}
+	check(HEGoStrataOutput.prepare_cached_contribution(host, cook, definition).ok, "replacement-only store row prepares a reload proof")
+	check(HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "an unchanged store binding seals the proof")
+	store.position.x = 1.0
+	check(not HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "moving the store during the cook rejects the proof")
+	store.position.x = 0.0
+	store.data_directory = "res://other_store"
+	check(not HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "rebinding the store's data directory rejects the proof")
+	store.data_directory = "res://store_fixture"
+	check(HEGoStrataOutput.cached_cook_evidence(host, cook).ok, "restoring the binding restores the proof")
+	for refused: Dictionary in [{"copia_replacement_only": true, "sets": ["cleared"]}, {"copia_input": true, "copia_replacement_only": true, "sets": []},
+			{"copia_input": true, "copia_replacement_only": true, "sets": ["cleared"], "points_of_sets": ["cleared"]},
+			{"copia_input": true, "copia_replacement_only": true, "sets": ["cleared"], "rect": Rect2(0, 0, 4, 4)},
+			{"copia_input": true, "copia_replacement_only": true, "sets": ["cleared"], "exclude_sets": ["kept"]}, {"copia_input": true, "sets": ["cleared"]}]:
+		host.input_stash = [{"inputs": ["../Store"], "settings": refused}]
+		check(not HEGoStrataOutput.prepare_cached_contribution(host, {}, definition).ok, "a store row that is not replacement-only whole sets is refused: %s" % [refused])
+	var plain := Node3D.new(); plain.name = "Plain"; scene.add_child(plain)
+	host.input_stash = [{"inputs": ["../Plain"], "settings": settings}]
+	check(not HEGoStrataOutput.prepare_cached_contribution(host, {}, definition).ok, "a node without the store API is not taken for a store")
+	scene.free()
+	DirAccess.remove_absolute(definition)
 
 
 class RefusingExtension extends HEGoCookExtension:
@@ -304,6 +344,7 @@ func run() -> void:
 	scene.free()
 	reload_proofs()
 	mesh_reload_proofs()
+	replacement_store_proofs()
 	print("HEGO_EXTENSION_POINTS_TEST: %s (%d checks, %d failures)" % ["PASS" if failures == 0 else "FAIL", checks, failures])
 	quit(0 if failures == 0 else 1)
 

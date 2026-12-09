@@ -58,7 +58,12 @@ only; Include Children and other input kinds are rejected. A mesh input is ident
 what the mesh upload sends: per surface its vertex positions, colours and triangle
 indices in surface order, plus the instance's material attributes and transform. The
 mesh resource's path and identity are not part of it, so an unchanged mesh saved and
-reloaded still verifies. Definitions are identified by content,
+reloaded still verifies. A Copia store row (see `hego_copia`) is accepted only as output
+bookkeeping: with `copia_replacement_only: true` in its settings, `copia_input`, explicit
+whole `sets`, and no `points_of_sets`, `exclude_sets` or `rect`, it may supply nothing but
+the names of the cells its result replaces. Its cells change whenever that result is
+written, so the proof seals the binding (the store's data directory, its transform and the
+sets) rather than their contents. The saved HDA must use such an input for nothing else. Definitions are identified by content,
 so the caller supplies the current path again after moving the project. There is no
 Houdini session or sibling cook involved in verification. Missing legacy receipts need
 one normal cook before saving; edited sources, definitions, producer parameters,
