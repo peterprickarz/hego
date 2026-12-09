@@ -53,8 +53,9 @@ static func _capture_layers(terrain: StrataTerrain3D, channel: StringName, throu
 		descriptors.append(StrataMacro.neutral_descriptor(channel, terrain.base_bounds))
 	for layer in terrain.get_layers():
 		if layer.enabled:
-			var field: StrataFieldData = layer.procedural_fields.get(String(channel))
+			# A stored layer may restore its fields lazily while resolving the channel data.
 			var storage := layer.get_channel_data(channel)
+			var field: StrataFieldData = layer.procedural_fields.get(String(channel))
 			var origin := field.sample_origin if field != null else Vector3(storage.grid_origin.x, 0.0, storage.grid_origin.y)
 			var sx := field.sample_step_x if field != null else Vector3(storage.sample_spacing, 0.0, 0.0)
 			var sy := field.sample_step_y if field != null else Vector3(0.0, 0.0, storage.sample_spacing)
@@ -197,8 +198,9 @@ static func create_snapshot(layer: StrataLayer, mode: String = "cumulative", opt
 			return _error("Blank/reserved ownership channel names cannot be exported")
 		seen_channels[name] = true
 		var resampled: Dictionary = grids.get(name, {})
-		var imported: StrataFieldData = layer.procedural_fields.get(name)
+		# Resolve lazy storage before capturing the field's physical lattice and metadata.
 		var storage := layer.get_channel_data(StringName(name))
+		var imported: StrataFieldData = layer.procedural_fields.get(name)
 		var origin := imported.sample_origin if imported != null else Vector3(storage.grid_origin.x, 0.0, storage.grid_origin.y)
 		var step_x := imported.sample_step_x if imported != null else Vector3(storage.sample_spacing, 0.0, 0.0)
 		var step_y := imported.sample_step_y if imported != null else Vector3(0.0, 0.0, storage.sample_spacing)
@@ -209,8 +211,12 @@ static func create_snapshot(layer: StrataLayer, mode: String = "cumulative", opt
 		var basis := Transform2D(Vector2(step_x.x, step_x.z), Vector2(step_y.x, step_y.z), Vector2(origin.x, origin.z))
 		var minimum := Vector2i.ZERO
 		var maximum := imported.resolution - Vector2i.ONE if imported != null else Vector2i.ZERO
-		var owned_rect := storage.get_owned_rect(StringName(name)) if mode == "raw" and imported == null else Rect2i()
-		if mode == "raw" and imported == null:
+		# A contribution layer's merged field spans its lattice from index 0 to its last owned
+		# tile; a raw read covers only the samples its contributions own, so a small patch far
+		# from the lattice origin stays a small snapshot.
+		var compact := mode == "raw" and (imported == null or layer.is_contribution_layer())
+		var owned_rect := storage.get_owned_rect(StringName(name)) if compact else Rect2i()
+		if compact:
 			if owned_rect.has_area():
 				minimum = owned_rect.position; maximum = owned_rect.end - Vector2i.ONE
 			elif storage.get_channel_names().has(name):
@@ -340,6 +346,7 @@ static func begin_transaction(host: Node, producer: String, targets: Array, inpu
 		if not is_instance_valid(layer) or not layer.is_inside_tree() or not layer.get_parent() is StrataTerrain3D or not layer.procedural:
 			return _error("Every target must be an explicitly procedural terrain layer")
 		if not layer.data.get_channel_names().is_empty(): return _error("A procedural target contains manual data; move those edits to a manual layer")
+		if layer.is_contribution_layer(): return _error("%s is a contribution layer; publish to it as a contribution (StrataContributions)" % layer.name)
 		var identity := layer.ensure_identity()
 		for sibling in (layer.get_parent() as StrataTerrain3D).get_layers():
 			if sibling != layer and sibling.ensure_identity() == identity: return _error("Duplicate persistent layer identity in one terrain")

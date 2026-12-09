@@ -52,7 +52,7 @@ extends Node3D
 		priority = value
 		_queue_rebuild()
 ## Cache outputs this writer replaces.
-@export_flags("Albedo", "Normal and roughness", "AO relief and metallic") var channels := 7:
+@export_flags("Albedo", "Normal and roughness", "Relief") var channels := 7:
 	set(value):
 		if channels == value: return
 		channels = value

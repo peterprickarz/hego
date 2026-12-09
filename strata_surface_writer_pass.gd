@@ -3,7 +3,7 @@ extends Node
 ## Renders StrataSurfaceWriter meshes for the pages of one StrataSurfaceCache. A tile is one
 ## SubViewport, three tile widths wide, with an orthographic top-down camera over the registry's
 ## private World3D: every writer is drawn once per output into its third (albedo; normal +
-## roughness; AO + relief + metallic; strata_surface_writer.gdshaderinc shifts each output's
+## roughness; relief; strata_surface_writer.gdshaderinc shifts each output's
 ## copy), so a tile costs one viewport render. A tile covers the cells of one page slot (the
 ## page and its border) at the page's mip. One dispatched in frame N is drawn by Godot at the
 ## end of frame N and composited into the page by the cache's compute fill in frame N+1
@@ -18,10 +18,10 @@ const _CAMERA_HEIGHT := 50000.0
 const _MEASURE_DELAY := 4
 
 ## Tiles drawn per frame at most (one viewport render each).
-var tiles_per_frame := 16
+var tiles_per_frame := 12
 ## Viewports kept at most (about 1 MB each for 128-cell pages). A tile holds its viewport for
 ## two frames.
-var max_viewports := 32
+var max_viewports := 16
 ## Viewports idle this long (seconds) are freed, except one.
 var idle_release_seconds := 5.0
 var registry: StrataSurfaceWriterRegistry

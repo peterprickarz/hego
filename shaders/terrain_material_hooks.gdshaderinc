@@ -1,6 +1,7 @@
 // Per-material custom fragment code. Only shaders that StrataRenderer generates
-// for a pool with StrataMaterial.custom_fragment_code include this file; the
-// plain terrain_surface.gdshader never does.
+// for a pool with StrataMaterial.custom_fragment_code include this file (and the
+// surface cache fill of such a pool, which splices it into GLSL); the plain
+// terrain_surface.gdshader never does. Structs only: keep it valid GLSL 450.
 //
 // Each material with code gets a generated function
 //   void strata_material_<id>(inout StrataSurface s, in StrataContext c)
@@ -23,11 +24,11 @@ struct StrataSurface {
 struct StrataContext {
 	vec3 position;         // surface point before material displacement, metres
 	vec3 world_position;   // rendered point in world space
-	vec3 view;             // unit vector from the surface toward the camera
+	vec3 view;             // unit vector from the surface toward the camera (surface cache: straight up)
 	vec3 geometric_normal; // lighting normal without any material normal map
 	vec2 uv;               // top-projection texture UV: position.xz * uv_scale
 	vec2 screen_uv;        // SCREEN_UV
-	vec3 axis_weights;     // this material's triplanar weights for the X, Y (top) and Z projections
+	vec3 axis_weights;     // this material's weights for the X, Y (top) and Z projections
 	float weight;          // this material's final blend weight here, in (0, 1]
 	float height;          // this material's ORMH height (alpha), 0.5 neutral
 	int id;                // material ID: the index in the material list

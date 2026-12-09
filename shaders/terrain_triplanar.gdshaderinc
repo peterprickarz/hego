@@ -1,4 +1,5 @@
-// Terrain-local triplanar projection. Uniform-free: every input is explicit.
+// Terrain-local projection of the material textures along the terrain axes, at most two of
+// them per point (biplanar). Uniform-free: every input is explicit.
 // Axis 0 projects along X, axis 1 along Y (top), axis 2 along Z.
 //
 // A frame's columns are (image right, image up, outward projection axis). All
@@ -8,23 +9,13 @@
 // sign from the projection normal so cliff images are never mirrored; their
 // image up is terrain +Y. A sign flip occurs only where that axis weight is 0.
 
-// pow(|n|, sharpness), normalized. The largest component is divided out first
-// so the dominant axis cannot underflow at sharpness 64; exact zeros stay zero.
-vec3 terrain_triplanar_weights(vec3 normal, float sharpness) {
-	vec3 magnitude = abs(normal);
-	magnitude /= max(magnitude.x, max(magnitude.y, magnitude.z));
-	// ShaderMaterial arrays start at zero before renderer binding, including
-	// existing editor instances when this uniform is added by shader hot reload.
-	float exponent = sharpness > 0.0 ? clamp(sharpness, 1.0, 64.0) : 4.0;
-	vec3 weights = pow(magnitude, vec3(exponent));
-	return weights / (weights.x + weights.y + weights.z);
-}
-
-// Per-material projection mode on top of terrain_triplanar_weights. Mode 0 is
-// the unchanged triplanar path. Unused axes get exactly zero weight, so callers
-// skip their fetches. ShaderMaterial int arrays start at zero (triplanar).
+// Axis weights of a material's projection (StrataMaterial.projection): 2 the two side axes
+// only, 3 the top alone, any other value biplanar, the two dominant axes. The kept axes weigh
+// pow(|n|, sharpness), normalized; the largest component is divided out first so the dominant
+// axis cannot underflow at sharpness 64. Unused axes get exactly zero weight, so callers skip
+// their fetches. ShaderMaterial int arrays start at zero (biplanar) before the renderer binds
+// them, and sharpness at zero (read as 4).
 vec3 terrain_projection_weights(vec3 normal, float sharpness, int mode) {
-	if (mode <= 0 || mode > 3) { return terrain_triplanar_weights(normal, sharpness); }
 	if (mode == 3) { return vec3(0.0, 1.0, 0.0); }
 	vec3 magnitude = abs(normal);
 	if (mode == 2) {

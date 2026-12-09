@@ -78,6 +78,16 @@ const LOD_REGION_FILE := "region_%d_%d.lod.res"
 ## coarse maps but no regions is valid, though is_resident() stays false for it.
 @export var coarse_level := 0
 @export var coarse_maps: Dictionary = {}
+## Region files written by a local update (StrataBake.update_regions): grid index -> file stem in
+## [member region_directory] ("<stem>.res" full, "<stem>.lod.res" partial). Regions not listed use
+## the bake's region_<i>_<j> files. Each local update writes new, uniquely named files and this
+## manifest names them, so a manifest never points at a half-replaced file. Empty for embedded data.
+@export var region_files: Dictionary = {}
+## What the bake that produced this data was asked for (spec inputs and composition options),
+## recorded by StrataBake.compile so StrataBake.update_regions can recompose regions exactly as
+## the bake did. "local_updatable" is false when a region cannot be recomposed from the stack
+## alone (precompiled heights or explicit cell masks); empty for data baked before this existed.
+@export var bake_recipe: Dictionary = {}
 ## Optional renderer settings captured by the bake (a duplicate, so later authoring edits never
 ## change a published artifact). Typed as Resource so runtime-only projects can parse this
 ## script without the settings class.
@@ -104,6 +114,9 @@ var _region_cache: Dictionary = {}
 var _missing: Dictionary = {}
 ## Vector2i -> path of the threaded loads in flight (see request_region).
 var _pending: Dictionary = {}
+## Paths of threaded loads that a local update made stale: their results are collected and
+## dropped by poll_regions(), never cached.
+var _stale_loads: Dictionary = {}
 
 ## Terrain lattice samples per axis (cells + 1).
 var resolution: Vector2i:
@@ -216,11 +229,24 @@ func level_count(name: String) -> int:
 
 ## File of the full region (all levels).
 func full_region_path(xy: Vector2i) -> String:
+	if region_files.has(xy): return region_directory.path_join(String(region_files[xy]) + ".res")
 	return region_directory.path_join(REGION_FILE % [xy.x, xy.y])
 
 ## File of the partial region (levels lod_level..).
 func lod_region_path(xy: Vector2i) -> String:
+	if region_files.has(xy): return region_directory.path_join(String(region_files[xy]) + ".lod.res")
 	return region_directory.path_join(LOD_REGION_FILE % [xy.x, xy.y])
+
+## File names (not paths) this manifest refers to in [member region_directory]: every region's
+## full file and, when lod files are in use, its partial file.
+func referenced_region_files() -> Dictionary:
+	var names := {}
+	for y in range(grid.y):
+		for x in range(grid.x):
+			var xy := Vector2i(x, y)
+			names[full_region_path(xy).get_file()] = true
+			names[lod_region_path(xy).get_file()] = true
+	return names
 
 ## The file a load with [param min_level] reads: the lod file when min_level >= lod_level and
 ## that file exists, otherwise the full file.
@@ -292,6 +318,11 @@ func request_region(xy: Vector2i, min_level: int = 0) -> bool:
 ## failed or malformed one is reported once and marked missing). Returns the indices whose
 ## cached region is new or was replaced by fuller data. Never blocks.
 func poll_regions() -> Array[Vector2i]:
+	for path: String in _stale_loads.keys():
+		var status := ResourceLoader.load_threaded_get_status(path)
+		if status == ResourceLoader.THREAD_LOAD_IN_PROGRESS: continue
+		if status == ResourceLoader.THREAD_LOAD_LOADED: ResourceLoader.load_threaded_get(path)
+		_stale_loads.erase(path)
 	var arrived: Array[Vector2i] = []
 	for xy: Vector2i in _pending.keys():
 		var path: String = _pending[xy]
@@ -358,14 +389,52 @@ func attach_region_directory(directory: String) -> void:
 	for xy in regions: _region_cache[xy] = regions[xy]
 	regions = {}
 	region_directory = directory
+	region_files = {}
 	_missing = {}
 
 ## Replaces the regions with an embedded set (and the directory with nothing).
 func embed_regions(embedded: Dictionary) -> void:
 	regions = embedded
 	region_directory = ""
+	region_files = {}
 	_region_cache = {}
 	_missing = {}
+
+## Publishes a validated local update in memory (StrataBake.update_regions calls it after the
+## files and manifest are written). [param update] holds regions {Vector2i: StrataRegionData}
+## (full, every level), scanned {Vector2i: Vector2 extrema}, files {Vector2i: stem} (directory
+## data), coarse_maps, region_extrema, height_min, height_max and bake_revision. Embedded data
+## replaces the regions; external data replaces the cached copies of exactly those regions
+## (a partial copy where only the lod data was cached), forgets earlier failures for them and
+## makes their threaded loads in flight stale, so an old file never reaches the cache. Every
+## other region, cached or embedded, keeps its object. Returns the files no longer referenced.
+func apply_local_update(update: Dictionary) -> PackedStringArray:
+	var retired := PackedStringArray()
+	var updated: Dictionary = update.regions
+	for xy: Vector2i in updated:
+		var region: StrataRegionData = updated[xy]
+		if not regions.is_empty():
+			regions[xy] = region
+			_scanned_extrema[xy] = update.scanned[xy]
+			continue
+		if (update.get("files", {}) as Dictionary).has(xy):
+			retired.append(full_region_path(xy))
+			retired.append(lod_region_path(xy))
+			region_files[xy] = update.files[xy]
+		if _pending.has(xy):
+			_stale_loads[_pending[xy]] = true
+			_pending.erase(xy)
+		_missing.erase(xy)
+		if _region_cache.has(xy):
+			var cached_first := (_region_cache[xy] as StrataRegionData).first_level
+			_region_cache[xy] = region if cached_first == 0 else region.partial_copy(cached_first)
+	coarse_maps = update.coarse_maps
+	region_extrema = update.region_extrema
+	height_min = float(update.height_min)
+	height_max = float(update.height_max)
+	bake_revision = int(update.bake_revision)
+	_compat_holes = PackedByteArray()
+	return retired
 
 ## Loads every region (external ones included, always the full files) for embedding in exports.
 func load_all_regions() -> Dictionary:
@@ -469,6 +538,11 @@ func validate(deep: bool = false) -> Dictionary:
 		return _error("Runtime render settings must be an StrataRenderSettings resource")
 	var coarse := _validate_coarse()
 	if not coarse.ok: return coarse
+	for xy in region_files:
+		var stem: Variant = region_files[xy]
+		if not xy is Vector2i or not _in_grid(xy) or not stem is String or not (stem as String).is_valid_filename() or not (stem as String).begins_with("region_"):
+			return _error("Region file override %s is malformed" % str(xy))
+	if not region_files.is_empty() and not regions.is_empty(): return _error("Embedded regions cannot have region file overrides")
 	if not regions.is_empty():
 		if payload_bytes() > MAX_PAYLOAD_BYTES: return _error("Embedded runtime payload exceeds the 512 MiB budget; save the regions to a directory")
 		if regions.size() != grid.x * grid.y: return _error("Embedded regions must cover the whole %s grid" % grid)
@@ -641,6 +715,7 @@ func duplicate_runtime(embed: bool = false) -> StrataRuntimeData:
 	copy.lod_level = lod_level
 	copy.coarse_level = coarse_level
 	copy.coarse_maps = coarse_maps.duplicate()
+	copy.bake_recipe = bake_recipe.duplicate(true)
 	copy.height_min = height_min
 	copy.height_max = height_max
 	copy.region_extrema = region_extrema.duplicate()
@@ -656,6 +731,7 @@ func duplicate_runtime(embed: bool = false) -> StrataRuntimeData:
 		copy.regions = copied
 	else:
 		copy.region_directory = region_directory
+		copy.region_files = region_files.duplicate()
 	return copy
 
 static func clone_region(region: StrataRegionData) -> StrataRegionData:

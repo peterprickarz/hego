@@ -35,7 +35,7 @@ var _source_uv_multiplier := 1.0
 		if uv_scale == value: return
 		uv_scale = value
 		emit_changed()
-## Triplanar axis-weight exponent, shared by color, normal and ORMH maps.
+## Projection axis-weight exponent, shared by color, normal and ORMH maps.
 ## Larger values make the transitions between projection axes sharper.
 @export_range(1.0, 64.0, 0.1) var triplanar_sharpness := 4.0:
 	set(value):
@@ -45,13 +45,15 @@ var _source_uv_multiplier := 1.0
 		if triplanar_sharpness == value: return
 		triplanar_sharpness = value
 		emit_changed()
-## Which terrain-local axes the textures are projected along. Triplanar blends
-## all three (default). Biplanar keeps the two dominant axes per fragment. Sides
-## uses X and Z only, never from above or below (cliffs); a nearly flat surface
-## falls back to a single side axis. Top is a single planar projection along Y.
-enum ProjectionMode { TRIPLANAR, BIPLANAR, SIDES, TOP }
-@export var projection: ProjectionMode = ProjectionMode.TRIPLANAR:
+## Which terrain-local axes the textures are projected along. Biplanar blends the
+## two dominant axes at each point (default). Sides uses X and Z only, never from
+## above or below (cliffs); a nearly flat surface falls back to a single side axis.
+## Top is a single planar projection along Y. Value 0, the former triplanar
+## projection of all three axes, loads as biplanar.
+enum ProjectionMode { BIPLANAR = 1, SIDES = 2, TOP = 3 }
+@export var projection: ProjectionMode = ProjectionMode.BIPLANAR:
 	set(value):
+		if int(value) <= 0 or int(value) > 3: value = ProjectionMode.BIPLANAR
 		if projection == value: return
 		projection = value
 		emit_changed()
@@ -186,6 +188,12 @@ func top_displacement() -> float:
 ## context fields. The result is blended with the other materials by weight.
 ## Empty (the default) keeps the plain terrain shader. Code that does not
 ## compile is reported and this material renders without it.
+## With the surface cache shading the terrain (StrataRenderSettings.surface_cache_shading) the
+## code runs once per cache cell, not per pixel, and without a camera: [code]c.view[/code] is
+## straight up, [code]c.world_position[/code] the terrain-local point, [code]c.screen_uv[/code]
+## the screen centre, and [code]s.emission[/code], [code]s.metallic[/code] and
+## [code]s.ao[/code] are not kept. It must then also compile as GLSL 450 (no fragment
+## built-ins such as TIME or textures); otherwise the cache holds the material without it.
 @export_multiline var custom_fragment_code := "":
 	set(value):
 		if custom_fragment_code == value: return

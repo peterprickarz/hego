@@ -51,13 +51,19 @@ int terrain_axis_texture(int id, int axis, vec3 projection_normal, inout float s
 
 // Signed material relief in metres along the terrain normal, before the renderer's
 // displacement strength and camera fade. The projections match terrain_surface_evaluate():
-// same base point, smooth normal and per-material axis weights, sampled at LOD0.
+// same base point, smooth normal and per-material axis weights. The cache may
+// filter each source height over its projected cell footprint before blending.
 float terrain_material_relief(vec3 base_point, vec3 projection_normal, float far_mix) {
 	ivec4 ids; vec4 weights; float discarded;
 	terrain_blend(base_point.xz, ids, weights, discarded);
 	float height_detail = 0.0;
 	mat3 frames[3];
 	for (int axis = 0; axis < 3; axis++) { frames[axis] = terrain_triplanar_frame(axis, projection_normal); }
+#ifdef STRATA_RELIEF_CELL_SIZE
+	vec2 gradient = -projection_normal.xz / max(projection_normal.y, 0.0001);
+	vec3 cell_dx = vec3(1.0, gradient.x, 0.0) * STRATA_RELIEF_CELL_SIZE;
+	vec3 cell_dy = vec3(0.0, gradient.y, 1.0) * STRATA_RELIEF_CELL_SIZE;
+#endif
 	// reliefs: each material's displaced height; the top set's projection uses its own strength.
 	vec4 reliefs = vec4(0.0); vec4 blend_heights = vec4(0.5); vec4 contrasts = vec4(0.0); vec4 biases = vec4(0.0);
 	for (int slot = 0; slot < 4; slot++) {
@@ -72,8 +78,16 @@ float terrain_material_relief(vec3 base_point, vec3 projection_normal, float far
 					int tid = terrain_axis_texture(id, axis, projection_normal, axis_scale);
 					float strength = tid != id ? top_material_displacement[id] : material_displacement[id];
 					vec2 uv = terrain_triplanar_uv(frames[axis], base_point) * axis_scale;
+#ifdef STRATA_RELIEF_CELL_SIZE
+					vec2 dx = terrain_triplanar_uv(frames[axis], cell_dx) * axis_scale;
+					vec2 dy = terrain_triplanar_uv(frames[axis], cell_dy) * axis_scale;
+					vec3 corner_weights;
+					vec2 sampled_alpha = vec2(terrain_bombed(id) ? terrain_bomb_ormh(tid, id, uv, dx, dy, corner_weights).a : terrain_ormh_grad(tid, uv, dx, dy).a);
+					if (far_mix > 0.0) { sampled_alpha.y = terrain_ormh_grad(tid, uv * far_uv_factor, dx * far_uv_factor, dy * far_uv_factor).a; }
+#else
 					vec2 sampled_alpha = vec2(terrain_bombed(id) ? terrain_bomb_height_lod(tid, id, uv, 0.0) : terrain_ormh_lod(tid, uv, 0.0).a);
 					if (far_mix > 0.0) { sampled_alpha.y = terrain_ormh_lod(tid, uv * far_uv_factor, 0.0).a; }
+#endif
 					blend_heights[slot] += mix(sampled_alpha.x, sampled_alpha.y, far_mix) * axis_weight;
 					reliefs[slot] += (mix(terrain_finite_height(sampled_alpha.x), terrain_finite_height(sampled_alpha.y), far_mix) - 0.5) * strength * axis_weight;
 				}
@@ -88,18 +102,24 @@ float terrain_material_relief(vec3 base_point, vec3 projection_normal, float far
 	return height_detail;
 }
 
-// The blended terrain material at a terrain position without custom fragment code (materials
-// with code are completed inline by terrain_surface.gdshader). base_point is the undisplaced
-// surface point, point_dx/point_dy its screen (or cache texel) derivatives, projection_normal
-// the continuous RF normal and geometric_normal the lighting normal the detail is reoriented
-// onto. Returns linear albedo before the terrain macro tint, AO/roughness/metallic after the
-// per-material roughness remap, and the unit terrain-local normal.
+// The blended terrain material at a terrain position. base_point is the undisplaced surface
+// point, point_dx/point_dy its screen (or cache texel) derivatives, projection_normal the
+// continuous RF normal and geometric_normal the lighting normal the detail is reoriented onto.
+// Returns linear albedo before the terrain macro tint, AO/roughness/metallic after the
+// per-material roughness remap, the unit terrain-local normal and the emission.
+//
+// With STRATA_MATERIAL_HOOKS defined (StrataMaterial.custom_fragment_code; the host defines
+// strata_material_has_hook() and strata_material_hook() before this file), each material with
+// code is completed by it before the blend. view, world_position and screen_uv fill its
+// StrataContext: the fragment's in the terrain shader; in the surface cache fill, which has no
+// camera, straight up, the terrain-local point and the screen centre.
 void terrain_surface_evaluate(vec2 position, vec3 base_point, vec3 point_dx, vec3 point_dy,
 		vec3 projection_normal, vec3 geometric_normal, float far_mix,
-		out vec3 color, out vec3 orm, out vec3 final_normal, out float discarded) {
+		vec3 view, vec3 world_position, vec2 screen_uv,
+		out vec3 color, out vec3 orm, out vec3 final_normal, out vec3 emission, out float discarded) {
 	ivec4 ids; vec4 weights;
 	terrain_blend(position, ids, weights, discarded);
-	color = vec3(0.0); orm = vec3(0.0);
+	color = vec3(0.0); orm = vec3(0.0); emission = vec3(0.0);
 	mat3 frames[3];
 	for (int axis = 0; axis < 3; axis++) { frames[axis] = terrain_triplanar_frame(axis, projection_normal); }
 	// Cache the RGBA ORMH projections before weighting the other families. Each
@@ -138,6 +158,15 @@ void terrain_surface_evaluate(vec2 position, vec3 base_point, vec3 point_dx, vec
 		}
 	}
 	weights = terrain_height_blend_weights(weights, heights, contrasts, biases);
+#ifdef STRATA_MATERIAL_HOOKS
+	vec3 hooked_normal = vec3(0.0);
+	StrataContext context;
+	context.position = base_point;
+	context.world_position = world_position;
+	context.view = view;
+	context.geometric_normal = geometric_normal;
+	context.screen_uv = screen_uv;
+#endif
 	// Tangent-space detail is accumulated per projection axis across materials;
 	// reorientation is linear in it, so each axis is reoriented once below.
 	vec3 axis_details[3];
@@ -146,6 +175,11 @@ void terrain_surface_evaluate(vec2 position, vec3 base_point, vec3 point_dx, vec
 		if (weights[slot] > 0.0) {
 			int id = ids[slot]; float scale = uv_scales[id];
 			vec3 axis_weights = slot_axis_weights[slot];
+#ifdef STRATA_MATERIAL_HOOKS
+			// A material with code is completed on its own before the blend.
+			bool hooked = strata_material_has_hook(id);
+			vec3 slot_color = vec3(0.0); vec3 slot_normal = vec3(0.0);
+#endif
 			for (int axis = 0; axis < 3; axis++) {
 				float axis_weight = axis_weights[axis];
 				if (axis_weight > 0.0) {
@@ -169,12 +203,37 @@ void terrain_surface_evaluate(vec2 position, vec3 base_point, vec3 point_dx, vec
 						vec3 far_normal = vec3(far_rg, sqrt(max(0.0, 1.0 - dot(far_rg, far_rg))));
 						near_normal = mix(near_normal, far_normal, far_mix);
 					}
+#ifdef STRATA_MATERIAL_HOOKS
+					// Reorientation is linear in detail, so this material's own sum
+					// equals its share of the per-axis accumulation below.
+					if (hooked) {
+						slot_color += sampled_color * axis_weight;
+						slot_normal += terrain_reoriented_normal(frames[axis], geometric_normal, near_normal * axis_weight);
+						continue;
+					}
+#endif
 					color += sampled_color * (weights[slot] * axis_weight);
 					axis_details[axis] += near_normal * (weights[slot] * axis_weight);
 				}
 			}
 			vec3 sampled_orm = packed_samples[slot].rgb;
 			sampled_orm.g = clamp(sampled_orm.g * material_roughness_scales[id] + material_roughness_biases[id], 0.0, 1.0);
+#ifdef STRATA_MATERIAL_HOOKS
+			if (hooked) {
+				float normal_length = length(slot_normal);
+				StrataSurface surface = StrataSurface(slot_color, normal_length > 0.00000001 ? slot_normal / normal_length : geometric_normal, sampled_orm.g, sampled_orm.b, sampled_orm.r, vec3(0.0));
+				context.uv = base_point.xz * scale; context.axis_weights = axis_weights;
+				context.weight = weights[slot]; context.height = packed_samples[slot].a; context.id = id;
+				strata_material_hook(id, surface, context);
+				float written_length = length(surface.normal);
+				// An unchanged normal restores this material's exact contribution.
+				vec3 written_normal = written_length > 0.00000001 ? surface.normal / written_length : geometric_normal;
+				color += surface.albedo * weights[slot];
+				hooked_normal += written_normal * (max(normal_length, 0.00000001) * weights[slot]);
+				sampled_orm = vec3(surface.ao, surface.roughness, surface.metallic);
+				emission += surface.emission * weights[slot];
+			}
+#endif
 			orm += sampled_orm * weights[slot];
 		}
 	}
@@ -187,6 +246,9 @@ void terrain_surface_evaluate(vec2 position, vec3 base_point, vec3 point_dx, vec
 	// normal map reproduces it exactly for every sharpness and crease setting.
 	final_normal = vec3(0.0);
 	for (int axis = 0; axis < 3; axis++) { final_normal += terrain_reoriented_normal(frames[axis], geometric_normal, axis_details[axis]); }
+#ifdef STRATA_MATERIAL_HOOKS
+	final_normal += hooked_normal;
+#endif
 	float final_length_squared = dot(final_normal, final_normal);
 	final_normal = final_length_squared > 0.00000001 ? final_normal * inversesqrt(final_length_squared) : geometric_normal;
 }
