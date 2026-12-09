@@ -770,22 +770,19 @@ func create_preset_file(preset_name: String) -> void:
 		push_error("[HEGo]: Invalid hego_asset_node or hego_tool_node. Cannot create preset.")
 	
 
+## Whether a cook or rebuild driven by this panel is currently running.
+func is_cooking() -> bool:
+	return _cooking
+
+
+## Rebuilds the parameter and input UI if this panel is currently displaying [param host].
+func refresh_if_showing(host: Node) -> void:
+	if not _cooking and is_instance_valid(host) and hego_tool_node == host:
+		await update_ui()
+
+
 func get_preset_res_path():
-	var operator: String = hego_tool_node.hego_get_asset_name()
-	var name := operator.trim_prefix("Sop/")
-	var directory := "res://hego/presets/"
-	var legacy := directory + name + ".tres"
-	for part in name.split("/"):
-		var stem := part.get_slice(".", 0).to_upper()
-		var device := stem in ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"] or (
-				stem.length() == 4 and stem.left(3) in ["COM", "LPT"] and stem.right(1) in "123456789¹²³")
-		if part in [".", ".."] or not part.is_valid_filename() or device:
-			# Existing Linux users can still load their namespaced library file.
-			if OS.get_name() != "Windows" and not name.contains("/") and FileAccess.file_exists(legacy):
-				return legacy
-			# A separate directory avoids collisions with existing valid operator names.
-			return directory + "encoded/" + name.sha256_text() + ".tres"
-	return legacy
+	return HEGoHDAPreset.preset_res_path(str(hego_tool_node.hego_get_asset_name()))
 	
 func update_preset_dropdown():
 	if hego_tool_node and hego_tool_node.has_method("hego_get_asset_name"):
