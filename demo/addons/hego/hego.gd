@@ -22,6 +22,7 @@ const SETTING_MAX_LOG_FILES := "hego/logging/max_log_files"
 func _enter_tree():
 	# Initialization of the plugin goes here.
 	bottom_panel = preload("res://addons/hego/hego_control.tscn").instantiate()
+	bottom_panel.add_to_group(&"_hego_bottom_panel")
 	add_control_to_bottom_panel(bottom_panel, "HEGo")
 	bottom_panel.get_node("TabContainer/HDA").input_visibility_undo_redo = get_undo_redo()
 	
