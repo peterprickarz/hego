@@ -2,6 +2,6 @@
   "format_version": 1,
   "package": "hego-strata",
   "addon_path": "addons/hego_strata",
-  "source_commit": "89c85825fb9732c3648243f1bc2630659b6d6318",
-  "requires": [{"package": "hego", "branch": "release-next", "addon_path": "addons/hego", "source_commit": "89c85825fb9732c3648243f1bc2630659b6d6318"}, {"package": "strata", "branch": "strata-release-next", "addon_path": "addons/strata", "source_commit": "89c85825fb9732c3648243f1bc2630659b6d6318"}]
+  "source_commit": "4093430a89ed7849db86a23e2a0d99e42def948d",
+  "requires": [{"package": "hego", "branch": "release-next", "addon_path": "addons/hego", "source_commit": "4093430a89ed7849db86a23e2a0d99e42def948d"}, {"package": "strata", "branch": "strata-release-next", "addon_path": "addons/strata", "source_commit": "4093430a89ed7849db86a23e2a0d99e42def948d"}]
 }
