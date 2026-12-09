@@ -772,7 +772,9 @@ func _load_blocking(update: Callable, timeout_sec: float) -> Dictionary:
 		_collect_tasks()
 		_drain_results()
 		_check_replacements()
-		if _update_needed:
+		# The sources stay put during a blocking load. Plan their sections once the
+		# current wave of directory reads has finished.
+		if _update_needed and _dir_requests.is_empty():
 			update.call()
 		_colliders.step(LOAD_NOW_BUDGET_USEC)
 		_drawer.step(LOAD_NOW_BUDGET_USEC)
