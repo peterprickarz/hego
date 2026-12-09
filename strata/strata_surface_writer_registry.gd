@@ -14,7 +14,7 @@ signal changed(bounds: AABB)
 signal materials_changed
 
 ## Writer outputs, each drawn by its own instance into its third of a writer tile: albedo,
-## normal + roughness, AO + relief + metallic.
+## normal + roughness, relief.
 const PASS_COUNT := 3
 ## Edge in metres of the cells of an entry's footprint grid (see add_entry()).
 const FOOTPRINT_CELL := 16.0

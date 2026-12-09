@@ -80,6 +80,16 @@ func set_selected_node(node: Node):
 	selected_hego_node_changed.emit(node)
 
 
+## Re-checks Houdini session status and updates the Session and Library tabs.
+func refresh_session_status() -> void:
+	_update_session_status()
+
+
+## Returns the HDA editor tab control, or null if unavailable.
+func get_hda_tab() -> Control:
+	return get_node_or_null("TabContainer/HDA") as Control
+
+
 # ─────────────────────────────────────────────
 # Session
 # ─────────────────────────────────────────────

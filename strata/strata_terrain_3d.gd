@@ -147,9 +147,25 @@ var override_channel: StringName = &"height":
 ## stored in the scene.
 signal runtime_data_changed
 signal runtime_bake_stale_changed(stale: bool)
+## A local update ([method update_runtime_regions], [method publish_runtime_changes]) replaced
+## [param regions] of the published bake in place (same [member runtime_data] object). [param areas]
+## are the changed terrain-local rectangles; [param coarse_changed] whether the coarse maps were
+## re-stitched. Followers refresh only what these regions cover: the region streamer rebinds them,
+## collision rebuilds its resident chunks over them, navigation rebakes its resident tiles there.
+signal runtime_regions_updated(regions: Array[Vector2i], areas: Array, coarse_changed: bool)
 @export_group("Runtime")
 @export var runtime_data: StrataRuntimeData
-@export var runtime_bake_stale := true
+@export var runtime_bake_stale := true:
+	set(value):
+		runtime_bake_stale = value
+		_runtime_stale_explicit = value
+## Opt-in fast iteration: every contribution commit ([StrataContributions]) is published into the
+## runtime bake at once with [method publish_runtime_changes], recomposing only the regions its
+## changed tiles reach. Off, the changes are recorded and the bake goes stale until
+## [method publish_runtime_changes] or a full bake. A local update that cannot run (for example
+## the bake's spec no longer matches the terrain) leaves the bake stale and says why; it never
+## falls back to a full bake on its own.
+@export var runtime_local_updates := false
 ## Bakes the complete enabled stack at the region spacing with holes and navigation
 ## exclusions, publishes it (and saves it to the storage directory when there is one). Saved
 ## procedural results are baked as they are, so a reopened scene needs no recook first.
@@ -165,6 +181,14 @@ signal runtime_bake_stale_changed(stale: bool)
 @export_tool_button("Add runtime renderer", "MeshInstance3D") var add_runtime_renderer_button = add_runtime_renderer
 @export_group("")
 var _runtime_signature: Variant = null
+# Explicit/saved staleness is cleared only by a full bake or an explicit assignment. Local
+# acknowledgements may clear signature-derived staleness, never this stronger flag.
+var _runtime_stale_explicit := true
+## Changes recorded since the published bake that a local update can publish: layer instance id ->
+## {layer: WeakRef, areas: Array[Rect2], channels: PackedStringArray}. Cleared by a full bake.
+var _runtime_dirty: Dictionary = {}
+## Result of the last local publication attempt ({} before any).
+var last_runtime_update: Dictionary = {}
 ## Seconds between checks of the procedural layers' [member StrataLayer.source_tokens].
 const SOURCE_POLL_INTERVAL := 0.25
 var _source_poll_elapsed := 0.0
@@ -391,14 +415,29 @@ func rebuild_preview() -> void:
 	# This is a bounded prototype preview, not production terrain LOD.
 	var nx := clampi(ceili(base_bounds.size.x / maxf(preview_spacing, 0.25)), 1, 192)
 	var nz := clampi(ceili(base_bounds.size.y / maxf(preview_spacing, 0.25)), 1, 192)
+	var step := base_bounds.size / Vector2(nx, nz)
+	var composed := StrataLayerData.compose_dense(
+			StrataProcedural._capture_layers(self, &"height", preview_through_layer), &"height",
+			Vector3(base_bounds.position.x, 0.0, base_bounds.position.y),
+			Vector3(step.x, 0.0, 0.0), Vector3(0.0, 0.0, step.y),
+			Vector2i(nx + 1, nz + 1), base_bounds, false, 0.0)
+	var heights: Image = composed.get("image")
+	# Fractional spacings can round the last native sample just outside the terrain.
+	var native_end := base_bounds.position + step * Vector2(nx, nz)
 	var vertices := PackedVector3Array()
 	var colors := PackedColorArray()
 	var normals := PackedVector3Array()
 	var indices := PackedInt32Array()
 	for z in range(nz + 1):
 		for x in range(nx + 1):
-			var p := base_bounds.position + base_bounds.size * Vector2(float(x) / nx, float(z) / nz)
-			var h := sample_height(p, preview_through_layer)
+			var p := base_bounds.position + step * Vector2(x, z)
+			if x == nx: p.x = base_bounds.end.x
+			if z == nz: p.y = base_bounds.end.y
+			var h: float
+			if heights == null or (x == nx and native_end.x != p.x) or (z == nz and native_end.y != p.y):
+				h = sample_height(p, preview_through_layer)
+			else:
+				h = heights.get_pixel(x, z).r
 			vertices.append(Vector3(p.x, h, p.y))
 			var color := Color("18382d").lerp(Color("4c6244"), clampf((h + 3.0) / 12.0, 0.0, 1.0))
 			if show_overrides and is_instance_valid(preview_through_layer):
@@ -474,6 +513,9 @@ func _process(delta: float) -> void:
 ## the editor and at runtime alike; call it directly to check at once.
 func check_procedural_sources() -> void:
 	for layer in get_layers():
+		if layer.is_contribution_layer():
+			StrataContributions.check_sources(layer)
+			continue
 		if layer.procedural and not layer.procedural_stale and not layer.source_tokens.is_empty() and not layer.sources_current():
 			layer.mark_stale("An input layer changed since this result was cooked; explicit recook required")
 
@@ -484,8 +526,15 @@ func _check_runtime_bake() -> void:
 	if _runtime_signature == null or runtime_bake_stale:
 		return
 	if StrataBake.stack_signature(self) != _runtime_signature:
-		runtime_bake_stale = true
-		runtime_bake_stale_changed.emit(true)
+		_set_runtime_signature_stale(true)
+
+func _set_runtime_signature_stale(stale: bool) -> void:
+	var value := stale or _runtime_stale_explicit
+	if value == runtime_bake_stale: return
+	var explicit := _runtime_stale_explicit
+	runtime_bake_stale = value
+	_runtime_stale_explicit = explicit
+	runtime_bake_stale_changed.emit(value)
 
 ## A bake from before coarse maps existed (Phase B) is stale as well: the streamer's horizon
 ## tier needs them, and every bake since writes them.
@@ -495,8 +544,12 @@ func is_runtime_bake_stale() -> bool:
 
 ## Called by StrataBake.bake() after the complete result validated. With a storage
 ## directory the bake is also written to its fixed file there.
-func publish_runtime_data(data: StrataRuntimeData, signature: Array) -> void:
+func publish_runtime_data(data: StrataRuntimeData, signature: Array) -> Dictionary:
 	data.bake_revision = (runtime_data.bake_revision if runtime_data != null else 0) + 1
+	if StrataStorage.has_storage(self):
+		var saved := StrataStorage.save_runtime_data(self, false, data)
+		if not saved.ok:
+			return {"ok": false, "message": "Could not publish the runtime manifest; previous bake kept: " + String(saved.message)}
 	var was_stale := runtime_bake_stale
 	var previous := runtime_data
 	runtime_data = data
@@ -509,13 +562,134 @@ func publish_runtime_data(data: StrataRuntimeData, signature: Array) -> void:
 				child.set(&"data", data)
 	_runtime_signature = signature
 	runtime_bake_stale = false
-	if StrataStorage.has_storage(self):
-		var saved := StrataStorage.save_runtime_data(self)
-		if not saved.ok:
-			push_error("Strata: bake published but not saved: " + String(saved.message))
+	_runtime_dirty = {}
 	runtime_data_changed.emit()
 	if was_stale:
 		runtime_bake_stale_changed.emit(false)
+	return {"ok": true}
+
+# Local runtime updates ----------------------------------------------------------
+
+## Records that [param layer] changed only inside [param areas] (terrain-local, already grown by
+## the change's sample reach) in [param channels], for a later local publication. Called by
+## [StrataContributions] for every commit; with [member runtime_local_updates] it publishes at once.
+func note_runtime_change(layer: StrataLayer, areas: Array, channels: PackedStringArray) -> void:
+	if not is_instance_valid(layer) or areas.is_empty(): return
+	var entry: Dictionary = _runtime_dirty.get(layer.get_instance_id(), {"layer": weakref(layer), "areas": [], "channels": PackedStringArray()})
+	(entry.areas as Array).append_array(areas)
+	for channel in channels:
+		if not (entry.channels as PackedStringArray).has(channel): (entry.channels as PackedStringArray).append(channel)
+	_runtime_dirty[layer.get_instance_id()] = entry
+	if runtime_local_updates and runtime_data != null:
+		var published := publish_runtime_changes()
+		if not published.get("ok", false):
+			push_warning("Strata: %s: local runtime update not applied, the bake stays stale: %s" % [name, published.get("message", "")])
+
+## Layers with recorded changes not yet in the published bake, and how many areas they hold.
+func pending_runtime_changes() -> Dictionary:
+	var layers := PackedStringArray()
+	var areas := 0
+	for id in _runtime_dirty:
+		var layer: StrataLayer = (_runtime_dirty[id].layer as WeakRef).get_ref()
+		if is_instance_valid(layer): layers.append(String(layer.name))
+		areas += (_runtime_dirty[id].areas as Array).size()
+	return {"layers": layers, "areas": areas}
+
+## Publishes every recorded change ([method note_runtime_change]) into the published bake with
+## [method StrataBake.update_regions], claiming the recorded layers: when nothing else changed
+## since the bake, it is current afterwards. [param options] go to update_regions (max_regions,
+## allow_stale_procedural). The record is kept when the update fails.
+func publish_runtime_changes(options: Dictionary = {}) -> Dictionary:
+	if _runtime_dirty.is_empty():
+		last_runtime_update = {"ok": true, "message": "No recorded changes", "report": {"regions": [], "region_count": 0}}
+		return last_runtime_update
+	var areas: Array = []
+	var layers: Array = []
+	for id in _runtime_dirty:
+		var layer: StrataLayer = (_runtime_dirty[id].layer as WeakRef).get_ref()
+		if is_instance_valid(layer): layers.append(layer)
+		areas.append_array(_runtime_dirty[id].areas)
+	var request := options.duplicate()
+	request["claim_layers"] = layers
+	last_runtime_update = StrataBake.update_regions(self, areas, request)
+	return last_runtime_update
+
+## Recomposes and publishes the regions of the published bake that changes inside [param areas]
+## can reach (see [method StrataBake.update_regions]). Claims no layer unless
+## [code]options.claim_layers[/code] says so, so the bake stays stale until then.
+func update_runtime_regions(areas: Array, options: Dictionary = {}) -> Dictionary:
+	last_runtime_update = StrataBake.update_regions(self, areas, options)
+	return last_runtime_update
+
+## Called by StrataBake.update_regions after a local update is published in memory: takes the
+## claimed layers' state as published, forgets their recorded changes and notifies followers.
+func runtime_regions_published(regions: Array[Vector2i], areas: Array, coarse_changed: bool, claimed: Array) -> void:
+	for layer in claimed:
+		if is_instance_valid(layer): _runtime_dirty.erase((layer as StrataLayer).get_instance_id())
+	_claim_runtime_layers(claimed)
+	runtime_regions_updated.emit(regions, areas, coarse_changed)
+
+## The published signature takes the current entries of the claimed layers when the stack's
+## structure (bounds, layer order) and their enable flag, manual data and procedural flag are
+## unchanged; every other entry keeps the published state, so unrelated edits keep the bake stale.
+func _claim_runtime_layers(claimed: Array) -> void:
+	if _runtime_signature == null: return
+	var current := StrataBake.stack_signature(self)
+	var published: Array = _runtime_signature
+	if current.size() != published.size() or current[0] != published[0]: return
+	var ids := {}
+	for layer in claimed:
+		if is_instance_valid(layer): ids[(layer as StrataLayer).get_instance_id()] = true
+	var merged := published.duplicate()
+	for index in range(1, current.size()):
+		var now: Array = current[index]
+		var then: Array = published[index]
+		if now[0] != then[0]: return
+		if ids.has(now[0]) and now[1] == then[1] and now[3] == then[3] and now[4] == then[4] and now[5] == then[5]:
+			merged[index] = now
+	_runtime_signature = merged
+	_set_runtime_signature_stale(current != merged)
+
+## A native contribution merge found no changed samples. Acknowledge only cook/freshness
+## metadata when the live field and all composition/manual state still match the published
+## layer. An earlier unpublished change, including a failed local publication, must stay dirty.
+func runtime_contribution_unchanged(layer: StrataLayer) -> void:
+	if _runtime_signature == null or runtime_data == null or not is_instance_valid(layer): return
+	if layer.get_parent() != self or not layer.is_contribution_layer() or layer.procedural_stale or not layer.contribution_load_error.is_empty(): return
+	if _runtime_dirty.has(layer.get_instance_id()): return
+	var now := StrataBake.layer_signature(layer)
+	for index in range(1, _runtime_signature.size()):
+		var then: Array = _runtime_signature[index]
+		if then[0] != now[0]: continue
+		for part in [0, 1, 2, 3, 4, 5, 8, 10]:
+			if now[part] != then[part]: return
+		_claim_runtime_layers([layer])
+		return
+
+## Trusted stored-field restoration, not an edit: call immediately after a complete successful
+## restore with layer_signature captured immediately before it. This fills only an initially
+## empty field entry in the saved-scene baseline. It assumes the restored saved sources belong
+## to that bake, exactly as normal scene loading does; it cannot verify external file contents.
+## No eager load is needed for baked playback. Pending edits, non-field changes, already loaded
+## fields and unrelated layer state are never absorbed; this method never clears a stale flag.
+func runtime_layer_fields_restored(layer: StrataLayer, before: Array) -> void:
+	if _runtime_signature == null or runtime_data == null or not is_instance_valid(layer): return
+	if layer.get_parent() != self or before.size() != 11 or not (before[10] as Dictionary).is_empty(): return
+	if _runtime_dirty.has(layer.get_instance_id()): return
+	var current := StrataBake.stack_signature(self)
+	var published: Array = _runtime_signature
+	if current.size() != published.size() or current[0] != published[0]: return
+	for index in range(1, current.size()):
+		if current[index][0] != published[index][0]: return
+	for index in range(1, current.size()):
+		var now: Array = current[index]
+		if now[0] != layer.get_instance_id(): continue
+		if published[index] != before or now.slice(0, 10) != before.slice(0, 10): return
+		var merged := published.duplicate()
+		merged[index] = now
+		_runtime_signature = merged
+		_check_runtime_bake()
+		return
 
 ## Read-only CPU queries of the published bake ({status, value}; see
 ## StrataRuntimeData.Status). They never compose layers or read the GPU.

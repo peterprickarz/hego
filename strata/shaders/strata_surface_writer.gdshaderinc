@@ -14,7 +14,7 @@
 // A writer that needs its own vertex() defines STRATA_WRITER_CUSTOM_VERTEX before the include
 // and ends vertex() with STRATA_WRITER_VERTEX; (it sets POSITION; leave VERTEX in model space).
 //
-// Each writer is drawn once per output (albedo / normal + roughness / AO + relief + metallic,
+// Each writer is drawn once per output (albedo / normal + roughness / relief,
 // the instance uniform strata_writer_pass) into its third of the writer tile, with
 // premultiplied over-blending; alpha is the coverage of every output. Overlapping writers sort by StrataSurfaceWriter.priority, then the
 // material's render_priority, then height (the higher wins). The render modes below are part
@@ -49,15 +49,13 @@ struct StrataWriterOutput {
 	vec3 normal;      // unit normal in ground space: terrain-local axes with Y up over flat ground;
 	                  // laid onto the terrain's own slope like a normal map (0, 1, 0 keeps the slope)
 	float roughness;
-	float metallic;
-	float ao;
 	float relief;     // material relief in metres along the normal, before the renderer's
 	                  // displacement strength (as StrataMaterial ORMH height x displacement)
 	float alpha;      // coverage 0..1 of all outputs
 };
 
 StrataWriterOutput strata_writer_output() {
-	return StrataWriterOutput(vec3(0.5), vec3(0.0, 1.0, 0.0), 1.0, 0.0, 1.0, 0.0, 1.0);
+	return StrataWriterOutput(vec3(0.5), vec3(0.0, 1.0, 0.0), 1.0, 0.0, 1.0);
 }
 
 // Writes the output of the pass being drawn; nothing outside its third of the tile (geometry
@@ -72,7 +70,7 @@ void strata_writer_emit_at(StrataWriterOutput o, float fragment_x, float viewpor
 		vec3 n = normalize(vec3(o.normal.x, max(o.normal.y, 0.0001), o.normal.z));
 		albedo = vec3(n.x * 0.5 + 0.5, n.z * 0.5 + 0.5, clamp(o.roughness, 0.0, 1.0));
 	} else {
-		albedo = vec3(clamp(o.ao, 0.0, 1.0), clamp(o.relief * 0.25 + 0.5, 0.0, 1.0), clamp(o.metallic, 0.0, 1.0));
+		albedo = vec3(clamp(o.relief * 0.25 + 0.5, 0.0, 1.0), 0.0, 0.0);
 	}
 }
 
@@ -133,8 +131,7 @@ struct StrataWriterMaterial {
 	vec3 albedo;      // linear
 	vec3 normal;      // tangent space of uv (OpenGL convention); see strata_writer_tangent_to_ground()
 	float roughness;  // after the material's roughness scale and bias
-	float metallic;
-	float ao;
+	float ao;         // the material's own occlusion texture (the cache holds none; for the writer's own use)
 	float relief;     // (ORMH height - 0.5) x the material's displacement, metres
 	float height;     // ORMH height, 0.5 neutral
 };
@@ -156,7 +153,6 @@ StrataWriterMaterial strata_writer_terrain_material(int id, vec2 uv, vec2 uv_dx,
 	m.albedo = color;
 	m.normal = vec3(rg, sqrt(max(0.0, 1.0 - dot(rg, rg))));
 	m.roughness = clamp(ormh.g * material_roughness_scales[slot] + material_roughness_biases[slot], 0.0, 1.0);
-	m.metallic = ormh.b;
 	m.ao = ormh.r;
 	m.height = ormh.a;
 	m.relief = (ormh.a - 0.5) * (top_texture_slots[slot] > 0 ? top_material_displacement[slot] : material_displacement[slot]);

@@ -17,6 +17,10 @@ const POINT_SELECTED_SCALE := 1.6
 const LINE_HOVER_SCALE := 1.5
 const LINE_SELECTED_SCALE := 2.0
 
+## Maximum connection count for plain-graph viewport click collision segments,
+## so huge cooked graphs do not slow down 3D viewport ray picking.
+const COLLISION_SEGMENT_LIMIT := 4096
+
 var _point_material: ShaderMaterial
 var _line_material: ShaderMaterial
 
@@ -77,8 +81,12 @@ func _redraw(gizmo: EditorNode3DGizmo) -> void:
 	# Path mode: ribbon or tube with its outline, as gizmo geometry so that View > Gizmos
 	# hides it and it never exists outside the editor.
 	var path_mesh := node.get_path_mesh()
+	var path_collision: TriangleMesh = null
 	if path_mesh != null and path_mesh.get_surface_count() > 0:
 		gizmo.add_mesh(path_mesh)
+		path_collision = _collision_triangles(node, path_mesh)
+		if path_collision != null:
+			gizmo.add_collision_triangles(path_collision)
 
 	_apply_sizes()
 	var edited := editor != null and editor.graph == node
@@ -89,6 +97,10 @@ func _redraw(gizmo: EditorNode3DGizmo) -> void:
 	var plain := _plain_lines(node)
 	if plain != null:
 		gizmo.add_mesh(plain, _line_material)
+	if path_collision == null and node.connection_count() <= COLLISION_SEGMENT_LIMIT:
+		var segs := _collision_segments(node)
+		if not segs.is_empty():
+			gizmo.add_collision_segments(segs)
 	if not edited:
 		return
 
@@ -142,6 +154,58 @@ func _redraw(gizmo: EditorNode3DGizmo) -> void:
 # Plain line meshes per graph (instance id -> [graph_version, mesh]). Untyped and checked:
 # a plugin instance alive across a script reload keeps null for members added since.
 var _line_cache = {}
+# Viewport click-selection collision caches (instance id -> [key, resource/array]).
+var _collision_mesh_cache = {}
+var _collision_segments_cache = {}
+
+
+func _collision_triangles(node: HEGoGraph3D, path_mesh: ArrayMesh) -> TriangleMesh:
+	if _collision_mesh_cache == null:
+		_collision_mesh_cache = {}
+	var key := node.get_instance_id()
+	var mesh_id := path_mesh.get_instance_id()
+	var cached: Array = _collision_mesh_cache.get(key, [])
+	if not cached.is_empty() and cached[0] == mesh_id:
+		return cached[1]
+	var tri_mesh: TriangleMesh = _build_collision_triangles(path_mesh)
+	for id in _collision_mesh_cache.keys():
+		if not is_instance_id_valid(id):
+			_collision_mesh_cache.erase(id)
+	_collision_mesh_cache[key] = [mesh_id, tri_mesh]
+	return tri_mesh
+
+
+static func _build_collision_triangles(path_mesh: ArrayMesh) -> TriangleMesh:
+	if path_mesh == null or path_mesh.get_surface_count() == 0:
+		return null
+	return path_mesh.generate_triangle_mesh()
+
+
+func _collision_segments(node: HEGoGraph3D) -> PackedVector3Array:
+	if _collision_segments_cache == null:
+		_collision_segments_cache = {}
+	var key := node.get_instance_id()
+	var cached: Array = _collision_segments_cache.get(key, [])
+	if not cached.is_empty() and cached[0] == node.graph_version:
+		return cached[1]
+	var segs := _build_collision_segments(node)
+	for id in _collision_segments_cache.keys():
+		if not is_instance_id_valid(id):
+			_collision_segments_cache.erase(id)
+	_collision_segments_cache[key] = [node.graph_version, segs]
+	return segs
+
+
+static func _build_collision_segments(node: HEGoGraph3D) -> PackedVector3Array:
+	var segs := PackedVector3Array()
+	var pt_count := node.points.size()
+	for c in node.connection_count():
+		var a: int = node.connections[c * 2]
+		var b: int = node.connections[c * 2 + 1]
+		if a >= 0 and b >= 0 and a < pt_count and b < pt_count:
+			segs.append(node.points[a])
+			segs.append(node.points[b])
+	return segs
 
 
 func _plain_lines(node: HEGoGraph3D) -> ArrayMesh:

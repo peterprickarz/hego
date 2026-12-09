@@ -1,7 +1,7 @@
 # HEGo + Strata addon bundle
 
 This bundle contains HEGo, Strata, the HEGo Strata bridge and the HEGo Terrain3D
-bridge, all from source commit 89c85825fb9732c3648243f1bc2630659b6d6318. Copy its four directories into a Godot
+bridge, all from source commit 4093430a89ed7849db86a23e2a0d99e42def948d. Copy its four directories into a Godot
 project's `addons/` directory. HEGo Terrain3D also needs the Terrain3D addon
 by TokisanGames (tested with 1.0.1) at `addons/terrain_3d`, which this bundle
 does not include; leave `hego_terrain3d/` out if you do not use Terrain3D.

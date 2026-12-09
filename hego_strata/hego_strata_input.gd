@@ -29,6 +29,7 @@ func sync(host: Node, existing_node: Variant, node: Node, settings: Dictionary) 
 	var source := snapshot(node, settings)
 	var cook: Variant = settings.get("_cook")
 	if cook is Dictionary and source.get("ok", false):
+		source["reload_source"] = HEGoStrataOutput.reload_source(host, node, settings)
 		HEGoStrataOutput.record_input(cook, source)
 	return await upload(host, existing_node, node, source)
 
@@ -90,7 +91,9 @@ static func upload(host: Node, existing: Variant, layer: StrataLayer, source: Di
 	# implicit sign flip: images/bases stay terrain-local and the input object carries
 	# the same global transform as an ordinary HEGo mesh input.
 	var uploaded := await HEGoNodeUtil.checked_task(host, node.set_fields(fields))
-	if not uploaded.ok: return uploaded
+	if not uploaded.ok:
+		uploaded.message = "%s: %s" % [layer.get_path(), uploaded.message]
+		return uploaded
 	if node.get_id() < 0: return {"ok": false, "message": "Could not instantiate terrain heightfield input"}
 	if not StrataProcedural.token_is_current(source.token): return {"ok": false, "message": "Terrain source changed during field upload"}
 	var transformed := await HEGoNodeUtil.checked_task(host, node.set_transform(source_transform, true))

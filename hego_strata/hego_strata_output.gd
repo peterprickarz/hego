@@ -18,19 +18,30 @@ extends HEGoOutputHandler
 ## [member StrataLayer.producer_path] and [member StrataLayer.producer_id], the inputs it was
 ## built from, and the host's [method signature]; the bridge's editor plugin uses these to
 ## mark it stale when the host changes ([method poll]), and Strata itself when an input does.
+##
+## A target that is a contribution layer ([method StrataLayer.is_contribution_layer]) receives the
+## cook as this host's contribution instead ([StrataContributions]): it replaces only what this
+## host contributed before, other hosts' contributions stay, and an explicit-empty result removes
+## it. The contributor identity is [method contributor_key], kept in the host's metadata so it
+## survives renaming and moving the node. A cook targets either contribution layers or ordinary
+## procedural layers, not both. An optional integer primitive attribute
+## hegostrata_contribution_priority orders contributions for the priority merge rule.
 
 ## Strata stores its field metadata under plain keys (role, channel, ...). In Houdini the
 ## same values are primitive attributes with this prefix, so they cannot collide with an
 ## HDA's own attributes.
 const ATTR_PREFIX := "hegostrata_"
-const STRATA_KEYS := ["layer_path", "empty", "role", "channel", "composition", "snapshot_mode", "resampled_spacing"]
+const STRATA_KEYS := ["layer_path", "empty", "role", "channel", "composition", "snapshot_mode", "resampled_spacing", "contribution_priority"]
 const TARGET_ATTR := "hegostrata_layer_path"
 const EMPTY_ATTR := "hegostrata_empty"
 const COMPOSITION_ATTR := "hegostrata_composition"
 const ROLE_ATTR := "hegostrata_role"
 const CHANNEL_ATTR := "hegostrata_channel"
+const PRIORITY_ATTR := "hegostrata_contribution_priority"
 ## Primitive attributes fetched with every field.
-const FETCHED_ATTRS := [TARGET_ATTR, EMPTY_ATTR, COMPOSITION_ATTR, ROLE_ATTR, CHANNEL_ATTR]
+const FETCHED_ATTRS := [TARGET_ATTR, EMPTY_ATTR, COMPOSITION_ATTR, ROLE_ATTR, CHANNEL_ATTR, PRIORITY_ATTR]
+## Host metadata holding its persistent contributor identity (see [method contributor_key]).
+const CONTRIBUTOR_META := &"hegostrata_contributor_id"
 ## Key the bridge keeps its per-cook state under in the shared cook dictionary
 ## ([member HEGoOutputContext.cook_state]): [code]inputs[/code], the snapshots
 ## [HEGoStrataInput] uploaded.
@@ -54,23 +65,35 @@ func should_handle(summary: Dictionary) -> bool:
 	return HEGoNodeUtil.output_has(summary, "has_volumes")
 
 
-## Fetches the volumes that name a Strata layer and publishes them as one transaction. A
-## rejected result is logged and recorded on the layers it was meant for, or the layers this
-## host published before when none could be resolved; their previous results stay in place.
+## Compatibility output-handler entry point: publishes and logs the result. To gate the
+## replacement of HEGo's Outputs subtree, call commit_cook from a cook extension instead.
 func handle(context: HEGoOutputContext) -> void:
+	_report(context.host, await commit_cook(context))
+
+
+## Fetches this cook's Strata volumes, validates its captured inputs/parameters and publishes
+## all targets in one transaction. Returns the actual {ok, message, ...} publication result;
+## no Strata targets is a successful no-op. A rejection records its reason on the targets (or
+## the host's previous targets when none resolve) and preserves their previous layer content.
+## An HEGoCookExtension may await this in cook_commit, before Outputs is replaced, and return
+## its result to reject that replacement on failure. Such callers must skip this output
+## handler for that cook via skips_output_handler, so fields are fetched and published once.
+## Optional [param accept_guard] is a synchronous caller dependency check. It runs after
+## every asynchronous fetch and again at the transaction boundary; false rejects all targets.
+## This method does not log the result; the caller decides how to report it.
+func commit_cook(context: HEGoOutputContext, accept_guard: Callable = Callable()) -> Dictionary:
 	var host := context.host
 	# A cheap metadata probe first, so a cook whose volumes are not Strata's never pays for
 	# the full strict sample fetch.
 	var layers: Variant = await context.await_task(context.asset.get_heightfield_layers(PackedStringArray([TARGET_ATTR])))
 	if layers is Array and not layers.any(_names_target):
-		return
+		return {"ok": true, "message": "No Strata targets in this cook"}
 	var fetched := await HEGoNodeUtil.checked_task(host, context.asset.get_heightfield_fields(PackedStringArray(FETCHED_ATTRS)))
 	if not fetched.ok or not fetched.value is Array:
-		_report(host, _refuse(host, [], "Strict heightfield fetch failed: " + String(fetched.get("message", "unreadable result"))))
-		return
+		return _refuse(host, [], "Strict heightfield fetch failed: " + String(fetched.get("message", "unreadable result")))
 	var fields: Array = fetched.value.filter(func(field): return field is Dictionary and not String(field.get("attrs", {}).get(TARGET_ATTR, "")).is_empty())
 	if fields.is_empty():
-		return
+		return {"ok": true, "message": "No Strata targets in this cook"}
 	# What the cook started from, as HEGoNode3D.cook recorded it. A host that changed while
 	# Houdini cooked, or a Houdini node whose parameters no longer match, makes the result
 	# stale before it is published.
@@ -81,10 +104,11 @@ func handle(context: HEGoOutputContext) -> void:
 		var preset := await HEGoNodeUtil.checked_task(host, context.asset.get_preset())
 		unchanged = preset.ok and preset.value is PackedByteArray and preset.value == cook.parm_stash
 	if not unchanged:
-		_report(host, _refuse(host, fields, "The HEGo node's parameters, inputs or transform changed during this cook"))
-		return
-	var guard := func() -> bool: return signature(host) == cooked
-	_report(host, publish(host, fields, cook.get(COOK_KEY, {}).get("inputs", []), cooked, guard))
+		return _refuse(host, fields, "The HEGo node's parameters, inputs or transform changed during this cook")
+	var proof := cached_cook_evidence(host, cook)
+	if not proof.ok: return _refuse(host, fields, proof.message)
+	var guard := func() -> bool: return signature(host) == cooked and (not accept_guard.is_valid() or bool(accept_guard.call()))
+	return publish(host, fields, cook.get(COOK_KEY, {}).get("inputs", []), cooked, guard, proof.evidence)
 
 
 # ─────────────────────────────────────────────
@@ -98,7 +122,7 @@ func handle(context: HEGoOutputContext) -> void:
 ## layer; [param guard], when valid, must still return true at commit. Fields without a
 ## target path are ignored. Needs no Houdini session, so tests and fixtures publish through
 ## it with fields of their own. Returns the transaction's [code]{ok, message}[/code].
-static func publish(host: Node, fields: Array, inputs: Array, host_signature: Dictionary = {}, guard: Callable = Callable()) -> Dictionary:
+static func publish(host: Node, fields: Array, inputs: Array, host_signature: Dictionary = {}, guard: Callable = Callable(), reload_evidence: Dictionary = {}) -> Dictionary:
 	if not host is Node3D or not host.is_inside_tree() or not _valid_transform(host.global_transform):
 		return _refuse(host, fields, "HEGo terrain hosts must be in the scene with translation/yaw and unit scale")
 	var routed := route_fields(host, fields)
@@ -108,6 +132,20 @@ static func publish(host: Node, fields: Array, inputs: Array, host_signature: Di
 		return {"ok": true, "message": "No Strata targets in this cook"}
 	if guard.is_valid() and not bool(guard.call()):
 		return _refuse(host, fields, "The HEGo node changed during this cook")
+	var shared: Array = []
+	for target in routed.targets:
+		if (target.layer as StrataLayer).is_contribution_layer(): shared.append(target.layer)
+	if not shared.is_empty():
+		if shared.size() != routed.targets.size():
+			return _refuse(host, fields, "A cook publishes either to contribution layers or to ordinary procedural layers, not both")
+		var context := {"guard": guard, "signature": host_signature, "priority": _priority_of(fields), "reload_evidence": reload_evidence}
+		var key := contributor_key(host, shared)
+		if key.is_empty():
+			return _refuse(host, fields, "Another node carries this node's contributor identity (%s) and the recorded producer cannot be resolved, so which one is the copy is unknown; clear that metadata on the copy" % String(host.get_meta(CONTRIBUTOR_META, "")))
+		var contribution := StrataContributions.begin(host, key, shared, inputs, context)
+		if not contribution.ok:
+			return _refuse(host, fields, contribution.message)
+		return StrataContributions.commit(contribution, routed.results)
 	var ticket := StrataProcedural.begin_transaction(host, producer_id(host), routed.targets, inputs, {"guard": guard, "signature": host_signature})
 	if not ticket.ok:
 		return _refuse(host, fields, ticket.message)
@@ -168,6 +206,148 @@ static func route_fields(host: Node, fields: Array) -> Dictionary:
 	return {"ok": true, "targets": targets, "results": results.values()}
 
 
+## Opt-in reload proof for a contribution cook. Call from cook_prepare after input rows are
+## finalized, before any uploads. The supplied file must be the authoritative saved definition
+## used by this cook (unsaved Session Sync networks cannot be proven by its file hash).
+## Explicit graphs, meshes, bounded Strata input rows and replacement-only Copia store rows
+## (settings copia_replacement_only) are supported; unsupported inputs reject this opt-in,
+## while ordinary bridge publication remains available without reload receipts.
+## The current file path is runtime-only: portable receipts contain its content hash.
+static func prepare_cached_contribution(host: Node, cook: Dictionary, definition_path: String) -> Dictionary:
+	var proof := _reload_producer(host, definition_path)
+	if not proof.ok: return proof
+	if not cook.get(COOK_KEY) is Dictionary: cook[COOK_KEY] = {}
+	cook[COOK_KEY].reload_prepared = {"producer": proof.producer, "definition_path": definition_path}
+	return {"ok": true, "message": "Contribution reload proof prepared"}
+
+
+## Captures the descriptor used for an actual uploaded terrain snapshot. Internal cook state
+## is excluded; supported terrain settings and paths are retained in the producer's row proof.
+static func reload_source(host: Node, layer: StrataLayer, settings: Dictionary) -> Dictionary:
+	var options := {}
+	for name in ["terrain_mode", "terrain_channels", "terrain_spacing", "terrain_channel_spacings", "terrain_max_samples", "terrain_compact_empty", "terrain_bounds"]:
+		if settings.has(name): options[name] = settings[name]
+	return {"path": String(host.get_path_to(layer)), "layer_id": layer.ensure_identity(), "settings": options.duplicate(true)}
+
+
+static func _reload_producer(host: Node, definition_path: String) -> Dictionary:
+	if not is_instance_valid(host) or not host.is_inside_tree(): return {"ok": false, "message": "Reload proof needs a live host"}
+	var definition := FileAccess.get_sha256(definition_path)
+	if definition.is_empty(): return {"ok": false, "message": "Reload proof definition is missing or unreadable: " + definition_path}
+	var rows: Variant = host.get("input_stash")
+	if not rows is Array: return {"ok": false, "message": "Reload proof needs explicit HEGo input rows"}
+	var descriptors: Array = []
+	var terrain_inputs: Array = []
+	for row in rows:
+		if not row is Dictionary or not row.get("inputs", []) is Array or not row.get("settings", {}) is Dictionary: return {"ok": false, "message": "Malformed reload input row"}
+		var settings: Dictionary = row.get("settings", {})
+		if settings.get("include_children", false): return {"ok": false, "message": "Reload proof requires explicit inputs, without Include Children"}
+		for path in row.get("inputs", []):
+			var node := HEGoInputNodes.resolve_input_node(host, path)
+			if node is StrataLayer and node.get_parent() is StrataTerrain3D:
+				if not settings.get("terrain_bounds") is Rect2: return {"ok": false, "message": "Reload proof requires bounded terrain inputs"}
+				var source := reload_source(host, node, settings)
+				terrain_inputs.append(source)
+				descriptors.append(source)
+			elif node is HEGoGraph3D:
+				descriptors.append({"path": String(path), "graph": StrataContributions.content_digest([node.points, node.connections, node.point_attribs, node.connection_attribs, node.global_transform])})
+			elif node is MeshInstance3D and node.mesh != null:
+				var surfaces: Array = []
+				for index in node.mesh.get_surface_count():
+					var arrays: Array = node.mesh.surface_get_arrays(index)
+					if arrays.size() != Mesh.ARRAY_MAX: return {"ok": false, "message": "Reload proof mesh surface cannot be read: " + String(path)}
+					# Match the native mesh upload: positions, colours, triangle indices,
+					# surface order and explicit instance material attributes. Resource
+					# identity/path is not geometry and changes on an unchanged save/reload.
+					surfaces.append([arrays[Mesh.ARRAY_VERTEX], arrays[Mesh.ARRAY_COLOR], arrays[Mesh.ARRAY_INDEX]])
+				descriptors.append({"path": String(path), "mesh": StrataContributions.content_digest([surfaces, HEGoInputNodes._material_attribs(node), node.global_transform])})
+			elif settings.get("copia_replacement_only", false) and _is_copia_store(node):
+				# Explicit output bookkeeping: this row supplies only cell names to clear,
+				# never placement geometry or terrain recipe data. Its own contents change
+				# when the result is written, so seal the binding rather than cell hashes.
+				# The saved HDA must use this input exclusively for replacement clears.
+				if not settings.get("copia_input", false) or settings.get("sets", []).is_empty() or not settings.get("points_of_sets", []).is_empty() or settings.has("rect") or not settings.get("exclude_sets", []).is_empty():
+					return {"ok": false, "message": "Replacement-only Copia proof requires explicit whole sets and no instance geometry."}
+				descriptors.append({"path": String(path), "replacement_store": node.get("data_directory"), "transform": node.global_transform, "sets": settings.sets})
+			else:
+				return {"ok": false, "message": "Reload proof input is missing or unsupported: " + String(path)}
+	var stable := signature(host).duplicate(true)
+	# HEGo captures the actual parameter preset after uploads, including Session Sync changes.
+	# commit_cook checks that preset separately; preparation guards graph/definition/rows.
+	stable.erase("parameters")
+	return {"ok": true, "producer": {"host": stable, "definition": definition, "inputs": descriptors, "terrain_inputs": terrain_inputs}}
+
+
+## A Copia store as HEGo's Copia input reads it: this addon does not depend on Copia, so the
+## store is recognised by its API (cell_points(), data_directory) rather than its class.
+static func _is_copia_store(node: Node) -> bool:
+	return node is Node3D and node.has_method(&"cell_points") and node.get(&"data_directory") is String
+
+
+static func _snapshot_digest(snapshot: Dictionary) -> String:
+	var identities: Array = []
+	for dependency in snapshot.token.layers:
+		identities.append(dependency.state.id)
+	return StrataContributions.content_digest([snapshot.fields, snapshot.token.mode, identities, snapshot.token.bounds, snapshot.token.transform])
+
+
+## Checks the prepared graph/mesh/definition against their current bytes and seals the *actual*
+## uploaded terrain snapshots. An input edited during the cook cannot bless older output.
+## Public for extensions/tests that publish already-fetched fields via publish(..., evidence).
+static func cached_cook_evidence(host: Node, cook: Dictionary) -> Dictionary:
+	var state: Dictionary = cook.get(COOK_KEY, {})
+	if not state.has("reload_prepared"): return {"ok": true, "evidence": {}}
+	var prepared: Dictionary = state.reload_prepared
+	var current := _reload_producer(host, prepared.definition_path)
+	if not current.ok: return current
+	if current.producer != prepared.producer: return {"ok": false, "message": "Contribution graph, mesh, definition or input rows changed during cook"}
+	var snapshots: Array = state.get("inputs", [])
+	var expected: Array = prepared.producer.terrain_inputs
+	if snapshots.size() != expected.size(): return {"ok": false, "message": "Reload proof does not cover every uploaded terrain input"}
+	var sources: Array = []
+	for index in snapshots.size():
+		var snapshot: Dictionary = snapshots[index]
+		if not snapshot.get("ok", false) or not StrataProcedural.token_is_current(snapshot.get("token", {})) or snapshot.get("reload_source", {}) != expected[index]: return {"ok": false, "message": "Reload proof terrain input differs from its prepared row"}
+		sources.append({"source": expected[index], "digest": _snapshot_digest(snapshot)})
+	return {"ok": true, "evidence": {"producer": prepared.producer.duplicate(true), "sources": sources}}
+
+
+## Verifies a loaded producer's saved contribution without cooking it. Call after restoring
+## upstream authoring fields. The host must uniquely carry its saved contributor key, and its
+## preset, graph, saved HDA, bounded source snapshots, target contract and cached output bytes
+## must all match. Failures leave the previous cache and stale state intact. A successful check
+## rebinds session tokens/read sets once; later edits use the normal freshness guards.
+static func revalidate_cached_contribution(host: Node, layer: StrataLayer, definition_path: String) -> Dictionary:
+	if not is_instance_valid(host) or not is_instance_valid(layer): return {"ok": false, "message": "Cached contribution producer or layer is missing"}
+	if not layer.is_inside_tree() or not host.is_inside_tree() or not layer.is_contribution_layer() or not layer.contribution_load_error.is_empty(): return {"ok": false, "message": "Contribution layer is unavailable or needs storage recovery"}
+	var key := String(host.get_meta(CONTRIBUTOR_META, ""))
+	var contribution: StrataContribution = layer.contributions.get(key)
+	if key.is_empty() or contribution == null: return {"ok": false, "message": "No saved contribution for " + String(host.name)}
+	if _key_holders(_scene_root(host), key).size() != 1 or _contribution_producer(layer, key, contribution) != host: return {"ok": false, "message": "Saved contributor identity is ambiguous or orphaned: " + key}
+	if not contribution.reload_pending and (contribution.stale or not contribution.sources_current()): return {"ok": false, "message": "Contribution was invalidated after loading; recook required"}
+	if signature(host) != contribution.producer_signature: return {"ok": false, "message": "Saved producer parameters, inputs or transform changed: " + String(host.name)}
+	var current := _reload_producer(host, definition_path)
+	if not current.ok: return current
+	if not StrataContributions.valid_reload_receipt(contribution.reload_receipt): return {"ok": false, "message": "Missing or malformed cached contribution receipt: " + String(host.name)}
+	var saved: Dictionary = contribution.reload_receipt.evidence
+	if not saved.get("producer") is Dictionary or not saved.get("sources") is Array: return {"ok": false, "message": "Malformed cached contribution evidence: " + String(host.name)}
+	if saved.is_empty() or saved.get("producer", {}) != current.producer: return {"ok": false, "message": "Saved graph/definition proof differs or is missing: " + String(host.name)}
+	if (StrataContributions._pending.get(StrataContributions._owner_key(layer), {}) as Dictionary).has(key): return {"ok": false, "message": "Contribution has a cook in flight"}
+	if contribution.reload_receipt.get("target", "") != StrataContributions.reload_target_digest(layer): return {"ok": false, "message": "Saved contribution target changed"}
+	if not contribution.reload_pending: return {"ok": true, "message": "Contribution is already verified"}
+	var snapshots: Array = []
+	var sources: Array = []
+	for source in current.producer.terrain_inputs:
+		var selected := host.get_node_or_null(NodePath(source.path)) as StrataLayer
+		if selected == null: return {"ok": false, "message": "Saved terrain input is missing: " + String(source.path)}
+		var snapshot := HEGoStrataInput.snapshot(selected, source.settings)
+		if not snapshot.ok: return snapshot
+		snapshots.append(snapshot)
+		sources.append({"source": source, "digest": _snapshot_digest(snapshot)})
+	var evidence := {"producer": current.producer, "sources": sources}
+	return StrataContributions.revalidate_loaded(host, layer, key, snapshots, evidence)
+
+
 ## Records [param snapshot], one Strata input uploaded for this cook, in the shared cook
 ## dictionary, so the transaction checks it is still current when it commits.
 static func record_input(cook: Dictionary, snapshot: Dictionary) -> void:
@@ -180,6 +360,95 @@ static func record_input(cook: Dictionary, snapshot: Dictionary) -> void:
 ## from the root of the scene it belongs to, or its absolute path when it belongs to none.
 static func producer_id(host: Node) -> String:
 	return String(host.owner.get_path_to(host)) if host.owner != null else String(host.get_path())
+
+
+## The stable identity [param host] contributes under to contribution layers, kept in its
+## metadata ([constant CONTRIBUTOR_META], saved with the scene). A host without one adopts the
+## key of a contribution in [param layers] it cooked before (its scene was not saved after the
+## first cook), or gets a new random one. A duplicated host still carrying the original's key
+## gets a new one while the original is live in the tree, so the copy never replaces the
+## original's contribution: the original is found by instance in the session that cooked it
+## (renaming or moving it keeps it), else by the recorded path, else as the one node carrying the
+## key (see [method poll]). Returns "" when another live node carries the key and neither can be
+## told to be the original; the caller refuses the cook rather than guess.
+static func contributor_key(host: Node, layers: Array = []) -> String:
+	var key := String(host.get_meta(CONTRIBUTOR_META, ""))
+	if key.is_empty():
+		for layer: StrataLayer in layers:
+			for existing in layer.contributions:
+				if StrataContributions.producer_of(layer, layer.contributions[existing]) == host:
+					key = String(existing)
+					break
+			if not key.is_empty(): break
+	else:
+		for layer: StrataLayer in layers:
+			var contribution: StrataContribution = layer.contributions.get(key)
+			if contribution == null: continue
+			var recorded := StrataContributions.producer_of(layer, contribution)
+			if recorded == host: continue
+			if recorded != null and recorded.is_inside_tree():
+				key = ""
+				break
+			if recorded == null and _key_holders(_scene_root(host), key).size() > 1: return ""
+	if key.is_empty(): key = Crypto.new().generate_random_bytes(16).hex_encode()
+	if String(host.get_meta(CONTRIBUTOR_META, "")) != key:
+		host.set_meta(CONTRIBUTOR_META, key)
+		# The key is part of the scene; it must be saved for the contribution to stay this host's.
+		if Engine.is_editor_hint() and host.is_inside_tree() and host.get_tree().edited_scene_root != null:
+			var editor := Engine.get_singleton("EditorInterface")
+			if editor != null: editor.call("mark_scene_as_unsaved")
+	return key
+
+
+## Removes every contribution [param host] made under the scene of [param root] (or the host's
+## scene), restoring what they covered. Call it from the user action that deletes or retires a
+## producer, never from the node leaving the tree: closing or switching a scene does that too.
+## For undo, keep [code]entry.layer.contributions[entry.key][/code] from
+## [method contributions_of] first and put it back with [method StrataContributions.replace].
+## Returns the results per removed contribution.
+static func retire(host: Node, root: Node = null) -> Array:
+	var results: Array = []
+	for entry in contributions_of(host, root):
+		results.append(StrataContributions.remove(entry.layer, entry.key))
+	return results
+
+
+## The contributions [param host] made: [code][{layer, key}][/code] over the scene under
+## [param root].
+static func contributions_of(host: Node, root: Node = null) -> Array:
+	var result: Array = []
+	if host == null or not host.is_inside_tree(): return result
+	_collect_layers(root if root != null else _scene_root(host), func(layer: StrataLayer):
+		for key in layer.contributions:
+			if StrataContributions.producer_of(layer, layer.contributions[key]) == host:
+				result.append({"layer": layer, "key": String(key)}))
+	return result
+
+
+## Contributions whose producer [method poll] already tried to find by its key, by instance id.
+static var _searched: Dictionary = {}
+
+## The producer of contribution [param key] of [param layer]. One whose record no longer
+## resolves (it was renamed or moved since the scene was saved, and has not cooked in this
+## session) is bound once to the single live node carrying its contributor identity, so a later
+## duplicate of that node is told apart from it.
+static func _contribution_producer(layer: StrataLayer, key: String, contribution: StrataContribution) -> Node:
+	var producer := StrataContributions.producer_of(layer, contribution)
+	if producer != null or _searched.has(contribution.get_instance_id()): return producer
+	_searched[contribution.get_instance_id()] = true
+	var holders := _key_holders(_scene_root(layer), key)
+	if holders.size() != 1: return null
+	StrataContributions.bind_producer(contribution, holders[0])
+	return holders[0]
+
+
+## Nodes under [param root] whose contributor identity is [param key].
+static func _key_holders(root: Node, key: String) -> Array[Node]:
+	var result: Array[Node] = []
+	if root == null: return result
+	if String(root.get_meta(CONTRIBUTOR_META, "")) == key: result.append(root)
+	for child in root.get_children(): result.append_array(_key_holders(child, key))
+	return result
 
 
 # ─────────────────────────────────────────────
@@ -224,6 +493,8 @@ static func watch(host: Node) -> void:
 static func inputs_changed(host: Node) -> void:
 	for layer in published_layers(host):
 		layer.mark_stale(STALE_PRODUCER)
+	for entry in contributions_of(host):
+		StrataContributions.mark_stale(entry.layer, entry.key, STALE_PRODUCER)
 
 
 ## One pass of the bridge's editor watch over the scene under [param root]: marks every current
@@ -239,7 +510,15 @@ static func poll(root: Node) -> void:
 	for terrain in root.get_tree().get_nodes_in_group(StrataTerrain3D.GROUP):
 		if terrain != root and not root.is_ancestor_of(terrain): continue
 		for layer: StrataLayer in terrain.get_layers():
-			if layer.procedural and not layer.procedural_stale and producer_changed(layer):
+			if layer.is_contribution_layer():
+				for key in layer.contributions:
+					var contribution: StrataContribution = layer.contributions[key]
+					if contribution == null: continue
+					var producer := _contribution_producer(layer, String(key), contribution)
+					if contribution.stale or contribution.producer_signature.is_empty() or not producer is HEGoNode3D: continue
+					if producer != null and signature(producer) != contribution.producer_signature:
+						StrataContributions.mark_stale(layer, String(key), STALE_PRODUCER)
+			elif layer.procedural and not layer.procedural_stale and producer_changed(layer):
 				layer.mark_stale(STALE_PRODUCER)
 
 
@@ -284,6 +563,13 @@ static func _signature_of(asset: String, parameters: Variant, inputs: Variant, t
 	var hashing := HashingContext.new(); hashing.start(HashingContext.HASH_SHA256)
 	if parameters is PackedByteArray and not parameters.is_empty(): hashing.update(parameters)
 	return {"asset": asset, "parameters": hashing.finish().hex_encode(), "inputs": inputs.duplicate(true) if inputs is Array else [], "transform": transform if transform is Transform3D else Transform3D()}
+
+## The contribution priority the fields carry (hegostrata_contribution_priority), 0 when none.
+static func _priority_of(fields: Array) -> int:
+	for source in fields:
+		if source is Dictionary and source.get("attrs", {}).has(PRIORITY_ATTR):
+			return int(source.attrs[PRIORITY_ATTR])
+	return 0
 
 static func _names_target(layer: Variant) -> bool:
 	var path: Variant = HEGoNodeUtil.get_attrib_value(layer, "attrs", TARGET_ATTR) if layer is Dictionary else null
