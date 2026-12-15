@@ -104,6 +104,21 @@ class _Record extends RefCounted:
 	var range_scale := 1.0
 
 
+const InstanceGroups = preload("res://addons/copia/copia_instance_groups.gd")
+var _instance_groups := InstanceGroups.new()
+
+## Collect visible CopiaInstanceGroup3D nodes into one derived input alongside this
+## store's existing sets. Enable on the world that owns the data directory.
+## Editor changes update locally. Players only stream the saved cells.
+@export var instance_groups_enabled := false:
+	set(value):
+		if value == instance_groups_enabled:
+			return
+		instance_groups_enabled = value
+		_instance_groups.invalidate()
+		if is_inside_tree():
+			_register_group_store()
+
 ## Directory of the store's data: [code]sets/[/code], [code]cells/[/code] and [code]far/[/code],
 ## with the index files [code]sets/index.copiaindex[/code] and [code]cells/index.copiaindex[/code].
 @export_dir var data_directory := "":
@@ -286,6 +301,17 @@ func _ready() -> void:
 
 func _notification(what: int) -> void:
 	match what:
+		NOTIFICATION_ENTER_TREE:
+			_register_group_store()
+		NOTIFICATION_EXIT_TREE:
+			if is_in_group(InstanceGroups.Group.STORES):
+				remove_from_group(InstanceGroups.Group.STORES)
+				InstanceGroups.Group._revision += 1
+		NOTIFICATION_EDITOR_PRE_SAVE:
+			if instance_groups_enabled and not data_directory.is_empty():
+				var result := sync_instance_groups()
+				if not result.ok:
+					push_error("Copia instance groups: " + str(result.error))
 		NOTIFICATION_ENTER_WORLD:
 			_start()
 		NOTIFICATION_EXIT_WORLD:
@@ -310,6 +336,8 @@ func _notification(what: int) -> void:
 
 
 func _process(delta: float) -> void:
+	if Engine.is_editor_hint() and instance_groups_enabled:
+		_instance_groups.poll(self, delta)
 	if _drawer == null:
 		_poll_build(delta)  # a background build finishes outside the world too
 		return
@@ -364,6 +392,38 @@ func _get_configuration_warnings() -> PackedStringArray:
 
 
 # --- Writing and building ---------------------------------------------------------------------
+
+
+func _register_group_store() -> void:
+	if instance_groups_enabled:
+		add_to_group(InstanceGroups.Group.STORES)
+	elif is_in_group(InstanceGroups.Group.STORES):
+		remove_from_group(InstanceGroups.Group.STORES)
+	InstanceGroups.Group._revision += 1
+
+
+## Customise local point columns before a generator creates its scene-owned snapshot.
+func prepare_instance_group(points: Dictionary) -> Dictionary:
+	return points
+
+
+## Build changed group cells and refresh the live store. Returns ok and error,
+## plus the affected cells on success. During a batch, defers work to the outer end.
+func sync_instance_groups() -> Dictionary:
+	return _instance_groups.sync(self)
+
+
+## Defer publication while a tool updates several groups together.
+func begin_instance_group_batch() -> void:
+	_instance_groups.depth += 1
+
+
+## Balance each begin, including on error. The last end publishes accepted groups.
+func end_instance_group_batch() -> Dictionary:
+	if _instance_groups.depth == 0:
+		return {"ok": false, "error": "No instance group batch is active"}
+	_instance_groups.depth -= 1
+	return sync_instance_groups()
 
 
 ## Applies [param clears] and [param points] with [code]CopiaSets.apply[/code] (the design page's
@@ -1173,6 +1233,7 @@ func _target_position() -> Variant:
 
 # Forgets every cached file and loaded group; used when the data directory or a grid size changes.
 func _reset_data() -> void:
+	_instance_groups.invalidate()
 	_unload_all()
 	_cancel_directory_reads()
 	_cells_known.clear()

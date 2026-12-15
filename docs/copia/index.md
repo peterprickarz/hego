@@ -53,6 +53,12 @@ source.
 set is in `default`. Each set has one file per cell, which is the editor data and the source of
 truth.
 
+**Instance group.** A `CopiaInstanceGroup3D` owns a local `CopiaInstanceData` snapshot.
+Use one per independent generator or repeated subscene. Enable **Instance Groups Enabled**
+on the destination store. An empty group **Store** path binds to the only enabled store
+in the same world. Use an explicit path for multiple stores. The snapshot is authoritative
+and can be embedded in a scene or saved as a resource. Duplicates share it until replaced.
+
 **Build.** A native step that turns the set files of a cell into one built cell: finished
 batches with the instance buffers MultiMesh takes as they are, single-instance transforms, and
 collider transforms. Impostors are built into a coarser far grid. The build reads each object as
@@ -82,3 +88,39 @@ and shapes) is applied when a cell loads. The resources tell you which: they emi
 Copy `addons/copia` into the project and enable the plugin in Project Settings. The plugin adds
 a panel to the inspector of the store node; the node and the resource classes are available as
 soon as the files are in the project. [Getting started](getting_started.md) goes on from there.
+
+## Scene-owned placements
+
+Create the group beneath the object that owns the placements. Its Inspector shows the
+instance count, referenced objects and bounds of the origins. Use a separate data directory
+for each world. One store must see all the groups belonging to that directory.
+
+```gdscript
+var snapshot := CopiaInstanceData.new()
+snapshot.points = {
+    "object_paths": PackedStringArray(["res://props/post.tres"]),
+    "object": PackedInt32Array([0]),
+    "transform": PackedFloat32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 2])
+}
+$Fence/Instances.data = snapshot
+```
+
+The example uses a placeholder post path. Supply your own CopiaObject or mesh.
+The point table accepts the same optional columns as `write`. Transforms are local to
+the group. Keep the same types for extra attributes across all groups. Replace the
+snapshot to recook a duplicate independently. For an in-place edit of shared data,
+call `emit_changed()` on the resource.
+
+Moving, hiding, replacing or removing groups updates the affected cells in the editor.
+Moving a group moves its saved placements and does not run terrain fitting. A command-line
+tool should call `store.sync_instance_groups()` once after loading the complete scene or
+editing it. Check the returned `ok` and `error`. Surround multiple generator calls with
+`begin_instance_group_batch()` and `end_instance_group_batch()`, balancing them on error
+too. The outermost end publishes all accepted groups.
+
+The store reserves one derived set, `_copia_scene_groups`, to feed the normal cell builder.
+Do not paint or write into this cache. To retire it, remove the groups and sync before
+disabling collection. Rebuilding from scratch requires the complete authored scene.
+The first sync reconciles previous cells with the scene. Subsequent syncs collect neighbours
+only in affected cells. Ordinary sets keep their own ownership. A running game streams
+the built cells and does not write scene changes to disk automatically.
