@@ -1,10 +1,9 @@
 # Copia and Houdini
 
-With the HEGo Copia bridge, an HDA cooked by a `HEGoNode3D` can spawn instances into a Copia
-store, and can read what a store already holds. The HDA decides what is spawned and what is
-cleared; the bridge never removes anything on its own. Typical uses are scattering vegetation
-and rocks over a level, regenerating the instances of one area, and placing one tool's points
-around the instances another tool wrote.
+A Houdini Digital Asset can return a group of instances owned by its scene or write
+points directly into Copia sets. Use a scene group for a complete object such as a
+fence along a spline. Use direct set writes to replace selected cells of a larger
+scatter. Both workflows support reading existing store content through an input row.
 
 ## Install the bridge
 
@@ -23,12 +22,54 @@ Enable **HEGo**, **Copia** and **HEGo Copia** under **Project Settings → Plugi
 plugin reports which addon is missing if one is. HEGo itself must be set up with a working
 Houdini session as described in {doc}`/about/getting_started`.
 
-The bridge adds nothing to your scene. HEGo picks up its output and input handlers
+HEGo picks up the bridge's output and input handlers
 ({ref}`HEGoCopiaOutput<class_HEGoCopiaOutput>` and {ref}`HEGoCopiaInput<class_HEGoCopiaInput>`)
 automatically, so any `HEGoNode3D` can write to a store and any store can be wired into an input
 row. See {doc}`/bridges/index` for how bridges fit into HEGo.
 
-## How a cook works
+## Scene-owned output
+
+1. On the destination `CopiaStore3D`, enable **Instance Groups Enabled** and set a data directory.
+2. Add a `HEGoCopiaGroup` child directly under the generator's `HEGoNode3D`. Put it before
+   any cook extension that reads the Copia report in `cook_finished`. Set **Store** relative
+   to that child if more than one enabled store shares its world. Leave **Store** blank to
+   use the only enabled store. A standalone scene with no enabled store can also be cooked
+   and saved with a blank path, then instanced in a world that supplies the store.
+3. Emit `hegocopia_object` and placement attributes in the host's local space. The
+   [point attributes](#point-attributes) below also support colour, custom data, density
+   priority and pass-through columns. The extension takes over all Copia output of this
+   host. It ignores `hegocopia_store` and `hegocopia_set` and discards clear requests.
+   Omit the Copia input row if its only purpose was clearing a previous result.
+4. Press **Recook** and save the scene. Select `Outputs/Instances` to inspect the group.
+
+```text
+Fence (HEGoNode3D)
+├── Graph (HEGoGraph3D)
+├── CopiaGroup (HEGoCopiaGroup)
+└── Outputs
+    └── Instances (CopiaInstanceGroup3D)
+```
+
+The extension checks the point data and destination before HEGo removes the previous
+output. A successful cook replaces the group's embedded `CopiaInstanceData`, including
+when the result is empty. Other HEGo outputs can share the `Outputs` branch. Reserve
+the name `Instances` there for this group. The host's [options](#options) still control
+extra attributes. Its report counts the group's placements, with a clear count of zero.
+A store subclass can adapt the local columns in `prepare_instance_group(points)`.
+
+The store synchronises changed cells after publication. When cooking many hosts in
+one tool, surround the calls to `cook()` with `begin_instance_group_batch()` and
+`end_instance_group_batch()` on the store. Always end the batch, including after a failed
+cook, and check the returned result. A sync failure marks the cook as failed and leaves
+the new group available for inspection.
+
+When migrating a set writer, remove its old placements separately once the new group
+has been verified. Clearing a shared set would remove contributions from other tools.
+
+## Direct set writes
+
+Without the extension, the bridge writes into sets using the following workflow.
+
 
 1. **Inputs.** An input row that names a `CopiaStore3D` sends the store's cells (and, if asked,
    some of its points) to the HDA as a point cloud. See [the Copia input](#the-copia-input).
@@ -51,7 +92,7 @@ bridge's; the others are the usual Houdini names.
 | Attribute | Type | Meaning |
 | --- | --- | --- |
 | `hegocopia_object` | string | Resource path of a `CopiaObject` (or of a `Mesh`, drawn with default settings). A non-empty value makes the point an instance. |
-| `P` | vector | Position, in the store's local space. |
+| `P` | vector | Position in store-local space for direct writes or host-local space for a scene group. |
 | `orient` | vector4 | Orientation as a quaternion (x, y, z, w). Used when present. |
 | `N`, `up` | vector | Orientation as a frame, when there is no `orient`: `N` is the forward (Z) axis, default `(0, 0, 1)`, and `up` the up axis, default `(0, 1, 0)`. |
 | `scale`, `pscale` | vector, float | Scale in the instance's own frame; `pscale` multiplies it. A missing value is 1. |
@@ -79,7 +120,7 @@ and several stores in one cook.
   in the options below; a listed one is stored with every point and handed back to readers.
 - **A point that is neither an instance nor a clear point** (no object, no clear) is skipped
   and counted in the report. It is not an error: an HDA's output may carry other points.
-- **Space.** Points are written to the store as they are, in the store's local space, and the
+- **Space for direct set writes.** Points are written to the store as they are, in the store's local space, and the
   Copia input sends them the same way. Keep the `HEGoNode3D` and the store at the same transform,
   usually the identity.
 
@@ -95,12 +136,12 @@ the same keys in the cook state under `hegocopia_options`, which wins.
 The cook state key `hegocopia` holds the report of the cook: `stores` (per store, what
 `HEGoCopiaOutput.write_attributes` returned), `errors`, `warnings`, `point_count`,
 `clear_count` and `skipped_count`. A `HEGoCookExtension` child of the node reads it in
-`cook_finished(context)` as `context.cook_state.hegocopia`. An output with no points at all
+`cook_finished(context)` as `context.cook_state.hegocopia`. In direct set mode an output with no points at all
 (nothing spawned and nothing cleared) leaves the store untouched and leaves no report: HEGo
 does not run the bridge for it. Errors and warnings are also
 written to HEGo's log, with the prefix `Copia:`.
 
-An error in the output (a store that cannot be found, points the store rejects) does not fail
+For direct set writes an error in the output (a store that cannot be found, points the store rejects) does not fail
 the cook: HEGo's output handlers have no way to, so the cook still counts as successful and the
 error is only in the log and the report. An error in the Copia input does fail the cook (see
 [the Copia input](#the-copia-input)).
@@ -110,6 +151,9 @@ files that were rewritten and `write.apply.unchanged` those whose content came o
 recook that clears and respawns exactly what was there rewrites no file and builds no cell.
 
 ## Which store
+
+The following path rules apply to direct set writes. Scene groups use the extension’s
+**Store** property instead.
 
 `hegocopia_store` is the node path of a `CopiaStore3D` from the scene root. The scene root is
 the owner of the `HEGoNode3D` (in the running game, the current scene). `Level/Props/Stones`

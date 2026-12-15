@@ -1,0 +1,52 @@
+<?xml version='1.0' encoding='utf-8'?>
+<class xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" name="HEGoCopiaGroup" inherits="HEGoCookExtension" xsi:noNamespaceSchemaLocation="https://raw.githubusercontent.com/godotengine/godot/master/doc/class.xsd">
+	<brief_description>
+		Publishes one HDA's local placements as a scene-owned [CopiaInstanceGroup3D].
+	</brief_description>
+	<description>
+		Add this directly under a [HEGoNode3D] to replace its [HEGoCopiaOutput] set writes. The extension converts the entire result before HEGo removes the previous output. Each successful cook creates [code]Outputs/Instances[/code] with a fresh embedded [CopiaInstanceData]. A valid empty output replaces the previous placements too. Put this child before extensions that read the Copia report in [code]cook_finished[/code]. The host's [code]hegocopia[/code] options still select extra attributes.
+	</description>
+	<tutorials>
+	</tutorials>
+	<methods>
+		<method name="cook_prepare">
+			<return type="Dictionary" />
+			<param index="0" name="_host" type="Node" />
+			<param index="1" name="cook" type="Dictionary" />
+			<description>
+			</description>
+		</method>
+		<method name="skips_output_handler">
+			<return type="bool" />
+			<param index="0" name="handler" type="Variant" />
+			<param index="1" name="_cook" type="Dictionary" />
+			<description>
+			</description>
+		</method>
+		<method name="cook_commit">
+			<return type="Dictionary" />
+			<param index="0" name="context" type="HEGoOutputContext" />
+			<description>
+			</description>
+		</method>
+		<method name="cook_finished">
+			<return type="Dictionary" />
+			<param index="0" name="context" type="HEGoOutputContext" />
+			<description>
+			</description>
+		</method>
+	</methods>
+	<members>
+		<member name="store" type="NodePath" setter="" getter="">
+			Path from this extension to a [CopiaStore3D] with scene groups enabled. Leave blank to bind to the only enabled store or to cook a standalone scene.
+		</member>
+	</members>
+	<constants>
+		<constant name="Bridge" value="&lt;Object&gt;">
+		</constant>
+		<constant name="Group" value="&lt;Object&gt;">
+		</constant>
+		<constant name="Data" value="&lt;Object&gt;">
+		</constant>
+	</constants>
+</class>

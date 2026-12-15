@@ -144,6 +144,7 @@ GROUPS = [
         "stores. It plugs into HEGo through :ref:`HEGoInputHandler<class_HEGoInputHandler>` "
         "and :ref:`HEGoOutputHandler<class_HEGoOutputHandler>`.",
         [
+            "HEGoCopiaGroup",
             "HEGoCopiaInput",
             "HEGoCopiaOutput",
         ],
