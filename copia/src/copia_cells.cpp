@@ -189,12 +189,9 @@ static bool parse_cell_head(const uint8_t *p_data, size_t p_size, CellDirectory 
     return true;
 }
 
-bool read_cell_directory(const String &p_path, CellDirectory &r_directory, std::string &r_error) {
-    Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
-    if (file.is_null()) {
-        r_error = "cannot open " + to_std(p_path);
-        return false;
-    }
+// The head of an open built file; the file position afterwards is unspecified.
+static bool read_open_directory(const Ref<FileAccess> &p_file, CellDirectory &r_directory, std::string &r_error) {
+    const Ref<FileAccess> &file = p_file;
     Bytes head(CELL_HEADER_SIZE);
     if (file->get_buffer(head.data(), CELL_HEADER_SIZE) != CELL_HEADER_SIZE) {
         r_error = "truncated header";
@@ -215,6 +212,15 @@ bool read_cell_directory(const String &p_path, CellDirectory &r_directory, std::
         return false;
     }
     return parse_cell_head(head.data(), head.size(), r_directory, head_size, r_error);
+}
+
+bool read_cell_directory(const String &p_path, CellDirectory &r_directory, std::string &r_error) {
+    Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
+    if (file.is_null()) {
+        r_error = "cannot open " + to_std(p_path);
+        return false;
+    }
+    return read_open_directory(file, r_directory, r_error);
 }
 
 bool decode_cell_file(const Bytes &p_file, CellDirectory &r_directory, std::string &r_error) {
@@ -243,15 +249,11 @@ bool cell_section_from_file(const Bytes &p_file, const CellSection &p_section, B
     return true;
 }
 
-bool read_cell_section(const String &p_path, const CellSection &p_section, Bytes &r_raw, std::string &r_error) {
+static bool read_open_section(const Ref<FileAccess> &p_file, const CellSection &p_section, Bytes &r_raw, std::string &r_error) {
+    const Ref<FileAccess> &file = p_file;
     r_raw.clear();
     if (p_section.size == 0) {
         r_error = "section is absent";
-        return false;
-    }
-    Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
-    if (file.is_null()) {
-        r_error = "cannot open " + to_std(p_path);
         return false;
     }
     if (p_section.offset + p_section.compressed > file->get_length()) {
@@ -381,7 +383,9 @@ Dictionary CopiaCells::read_directory(const String &p_path) {
     return result;
 }
 
-Dictionary CopiaCells::read_section(const String &p_path, const String &p_object_path, const String &p_section) {
+// One section of an open built file whose directory has been read.
+static Dictionary read_directory_section(const Ref<FileAccess> &p_file, const CellDirectory &p_directory, const String &p_object_path,
+        const String &p_section) {
     Dictionary result;
     result["ok"] = false;
     auto failed = [&](const std::string &p_error) {
@@ -398,14 +402,10 @@ Dictionary CopiaCells::read_section(const String &p_path, const String &p_object
     } else {
         return failed("section must be \"draw\", \"collider\" or \"impostor\"");
     }
-    CellDirectory directory;
     std::string error;
-    if (!read_cell_directory(p_path, directory, error)) {
-        return failed(error);
-    }
     std::string object_path = to_std(p_object_path);
     const CellEntry *entry = nullptr;
-    for (const CellEntry &candidate : directory.entries) {
+    for (const CellEntry &candidate : p_directory.entries) {
         if (candidate.path == object_path) {
             entry = &candidate;
             break;
@@ -415,7 +415,7 @@ Dictionary CopiaCells::read_section(const String &p_path, const String &p_object
         return failed("object is not in this cell");
     }
     Bytes raw;
-    if (!read_cell_section(p_path, entry->sections[slot], raw, error)) {
+    if (!read_open_section(p_file, entry->sections[slot], raw, error)) {
         return failed(error);
     }
     bool batches = slot == SECTION_IMPOSTOR || (slot == SECTION_DRAW && entry->draw == DRAW_MULTIMESH);
@@ -473,6 +473,43 @@ Dictionary CopiaCells::read_section(const String &p_path, const String &p_object
     result["keep_counts"] = keep_counts;
     result["buffers"] = buffers;
     return result;
+}
+
+Array CopiaCells::read_sections(const String &p_path, const PackedStringArray &p_object_paths, const PackedStringArray &p_sections) {
+    Array results;
+    const int64_t count = p_object_paths.size();
+    auto all_failed = [&](const std::string &p_error) {
+        for (int64_t i = 0; i < count; i++) {
+            Dictionary result;
+            result["ok"] = false;
+            result["error"] = to_godot(p_error);
+            results.push_back(result);
+        }
+        return results;
+    };
+    if (p_sections.size() != count) {
+        return all_failed("object_paths and sections must have the same length");
+    }
+    Ref<FileAccess> file = FileAccess::open(p_path, FileAccess::READ);
+    if (file.is_null()) {
+        return all_failed("cannot open " + to_std(p_path));
+    }
+    CellDirectory directory;
+    std::string error;
+    if (!read_open_directory(file, directory, error)) {
+        return all_failed(error);
+    }
+    for (int64_t i = 0; i < count; i++) {
+        results.push_back(read_directory_section(file, directory, p_object_paths[i], p_sections[i]));
+    }
+    return results;
+}
+
+Dictionary CopiaCells::read_section(const String &p_path, const String &p_object_path, const String &p_section) {
+    PackedStringArray object_paths, sections;
+    object_paths.push_back(p_object_path);
+    sections.push_back(p_section);
+    return read_sections(p_path, object_paths, sections)[0];
 }
 
 Array CopiaCells::list_cells(const String &p_directory, bool p_verify) {
@@ -569,6 +606,7 @@ void CopiaCells::_bind_methods() {
     ClassDB::bind_static_method("CopiaCells", D_METHOD("read_directory", "path"), &CopiaCells::read_directory);
     ClassDB::bind_static_method("CopiaCells", D_METHOD("read_section", "path", "object_path", "section"),
             &CopiaCells::read_section, DEFVAL("draw"));
+    ClassDB::bind_static_method("CopiaCells", D_METHOD("read_sections", "path", "object_paths", "sections"), &CopiaCells::read_sections);
 }
 
 } // namespace Copia

@@ -173,7 +173,8 @@ physics objects on the main thread, nearest first.
   `unload_margin` (32 m). Keep `unload_margin` above `load_margin`. An object with no range is
   loaded in every cell, so give large stores finite ranges.
 - **Frame budget.** `frame_budget_usec` (500 by default) is the main-thread time per frame given
-  to creating and freeing objects. The renderer does more work of its own in the following frame,
+  to creating and freeing objects, and the same again to handling what the worker threads have
+  read. The renderer does more work of its own in the following frame,
   so choose about a sixth of the frame time you are willing to lose. A lower budget makes things
   appear later, not stall.
 - **Density.** `density` (0 to 1) draws that fraction of each batch's instances, chosen by their

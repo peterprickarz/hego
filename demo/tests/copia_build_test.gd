@@ -239,8 +239,33 @@ func test_impostor_batches(dir: String, points: Array) -> void:
 	for far_key: Array in far_expected:
 		var section: Dictionary = cells_reader.read_section(far_file(dir, far_key[0]), far_key[1])
 		check_batches(section, far_expected[far_key], fine[far_key[1]], 32.0, "fine far %s %s" % [far_key[0], far_key[1].get_file()])
+	check_read_sections(dir)
 	var restored: Dictionary = build.build_cells(dir, CELL, build.stale_cells(dir, CELL, objects), objects)
 	check(restored.ok and (build.stale_cells(dir, CELL, objects) as Array).is_empty(), "rebuilding for the default impostor batch leaves nothing stale")
+
+
+# read_sections gives, for every object and section of a file at once, what read_section gives.
+func check_read_sections(dir: String) -> void:
+	var asked := 0
+	var absent := 0
+	for path: String in CELLS.map(func(cell: Vector2i) -> String: return cell_file(dir, cell)) + [far_file(dir, far_of(CELLS[0]))]:
+		var paths := PackedStringArray()
+		var sections := PackedStringArray()
+		for object: String in cells_reader.read_directory(path).objects.keys() + ["res://not_in_this_cell.tres"]:
+			for section in ["impostor", "draw", "collider"]:
+				paths.append(object)
+				sections.append(section)
+		var read: Array = cells_reader.read_sections(path, paths, sections)
+		check(read.size() == paths.size(), "read_sections gives one result per request (%s)" % path.get_file())
+		for i in mini(read.size(), paths.size()):
+			asked += 1
+			absent += int(not read[i].ok)
+			check(read[i] == cells_reader.read_section(path, paths[i], sections[i]), "read_sections %s %s of %s" % [sections[i], paths[i].get_file(), path.get_file()])
+	check(asked > absent and absent > 0, "read_sections was checked with present and absent sections (%d of %d absent)" % [absent, asked])
+	var missing: Array = cells_reader.read_sections(dir.path_join("cells/none.copiacell"), PackedStringArray(["a", "b"]), PackedStringArray(["draw", "draw"]))
+	check(missing.size() == 2 and not missing[0].ok and not String(missing[1].error).is_empty(), "read_sections of a missing file fails for every request")
+	var uneven: Array = cells_reader.read_sections(cell_file(dir, CELLS[0]), PackedStringArray(["a", "b"]), PackedStringArray(["draw"]))
+	check(uneven.size() == 2 and not uneven[0].ok, "read_sections refuses arrays of different lengths")
 
 
 func snapshot(directory: String) -> Dictionary:

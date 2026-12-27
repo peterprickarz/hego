@@ -7,6 +7,7 @@
 #include <godot_cpp/variant/array.hpp>
 #include <godot_cpp/variant/dictionary.hpp>
 #include <godot_cpp/variant/packed_float32_array.hpp>
+#include <godot_cpp/variant/packed_string_array.hpp>
 #include <godot_cpp/variant/string.hpp>
 
 #include <string>
@@ -96,7 +97,6 @@ struct BatchRecord {
 // absent); offsets and sizes in p_directory are filled in.
 bool encode_cell_file(CellDirectory &r_directory, const std::vector<std::array<Bytes, SECTION_COUNT>> &p_raw, Bytes &r_out);
 bool read_cell_directory(const godot::String &p_path, CellDirectory &r_directory, std::string &r_error);
-bool read_cell_section(const godot::String &p_path, const CellSection &p_section, Bytes &r_raw, std::string &r_error);
 // The same from a whole built file already in memory.
 bool decode_cell_file(const Bytes &p_file, CellDirectory &r_directory, std::string &r_error);
 bool cell_section_from_file(const Bytes &p_file, const CellSection &p_section, Bytes &r_raw, std::string &r_error);
@@ -123,6 +123,9 @@ void encode_transform_section(const std::vector<float> &p_transforms, Bytes &r_r
 //     {ok, kind: "transforms", count, transforms (PackedFloat32Array, 12 per instance: basis
 //      x, y, z, origin)}
 //   An object or section that is absent returns {ok = false, error}.
+// read_sections(path, object_paths, sections) -> one read_section result per entry of the two
+//   parallel arrays, in their order. The file is opened once and its directory read once, which
+//   is most of the cost of a read_section call, so prefer this for several sections of a cell.
 class CopiaCells : public godot::RefCounted {
     GDCLASS(CopiaCells, godot::RefCounted)
 
@@ -142,6 +145,8 @@ public:
     static godot::Dictionary read_directory(const godot::String &p_path);
     static godot::Dictionary read_section(const godot::String &p_path, const godot::String &p_object_path,
             const godot::String &p_section = "draw");
+    static godot::Array read_sections(const godot::String &p_path, const godot::PackedStringArray &p_object_paths,
+            const godot::PackedStringArray &p_sections);
 
 protected:
     static void _bind_methods();

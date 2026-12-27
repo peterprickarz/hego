@@ -163,7 +163,7 @@ unscaled. It creates no child nodes and nothing it creates is saved with the sce
 | `impostor_cell_size` | `float` | 128.0 | Far cell edge in metres, a multiple of `cell_size`. A build input of every object with an impostor. |
 | `target` | `NodePath` | empty | The node of the default source. Empty: the viewport's current `Camera3D` in a game, the editor's 3D viewport camera in the editor. |
 | `use_default_source` | `bool` | true | Stream around the default source: `target` (or the current camera) with range scale 1, the store's `density`, colliders and shadows. Off: only `CopiaSource3D` nodes are streamed around, and `update_streaming(position)` and `load_now(position)` ignore their position. |
-| `frame_budget_usec` | `int` | 500 | Main-thread microseconds per frame for creating and freeing server objects. Colliders take up to half first; the drawer gets the rest. The renderer adds its own work in the next frame (about five times the step on the reference machine), so pass about a sixth of the frame time you are willing to lose. |
+| `frame_budget_usec` | `int` | 500 | Main-thread microseconds per frame for creating and freeing server objects. Colliders take up to half first; the drawer gets the rest. Turning what the workers have read into groups has the same time again. The renderer adds its own work in the next frame (about five times the step on the reference machine), so pass about a sixth of the frame time you are willing to lose. |
 | `load_margin` | `float` | 16.0 | Metres beyond an object's range at which its section is requested. |
 | `unload_margin` | `float` | 32.0 | Metres beyond the range at which it is freed. Must exceed `load_margin`. |
 | `update_interval` | `float` | 0.1 | Seconds between streaming updates. |

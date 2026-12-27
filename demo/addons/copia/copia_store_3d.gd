@@ -60,10 +60,12 @@ class _Loader extends RefCounted:
 	var mutex := Mutex.new()
 	var results: Array = []
 
-	func read_section(file: String, object_path: String, section: String, token: int) -> void:
-		var data: Dictionary = ClassDB.class_call_static("CopiaCells", "read_section", file, object_path, section)
+	# Several sections of one file: it is opened and its directory read once for all of them.
+	func read_sections(file: String, object_paths: PackedStringArray, sections: PackedStringArray, tokens: PackedInt64Array) -> void:
+		var read: Array = ClassDB.class_call_static("CopiaCells", "read_sections", file, object_paths, sections)
 		mutex.lock()
-		results.append([token, data])
+		for i in read.size():
+			results.append([tokens[i], read[i]])
 		mutex.unlock()
 
 	func read_directory(file: String, token: int) -> void:
@@ -154,7 +156,8 @@ var _instance_groups := InstanceGroups.new()
 		use_default_source = value
 		_update_needed = true
 ## Main-thread time in microseconds given to creating and freeing server objects per frame.
-## Colliders take up to half of it first; the drawer gets the rest. The renderer adds work of its
+## Colliders take up to half of it first; the drawer gets the rest. Turning what the workers have
+## read into groups has the same time again, before that. The renderer adds work of its
 ## own in the frame after creation (about five times the step on the reference machine; see the
 ## design page, "Budget"), so pass about a sixth of the frame time you are willing to lose.
 @export_range(1, 100000, 1, "or_greater", "suffix:usec") var frame_budget_usec := 500
@@ -230,6 +233,9 @@ var _tasks: Array[int] = []
 var _token := 0
 var _requests := {}  # token -> _Record (sections)
 var _dir_requests := {}  # token -> [is_far, cell]
+var _section_reads := {}  # file -> [object paths, sections, tokens]: requested, not yet handed to a worker
+var _results: Array = []  # read by the workers, not yet handled: [token, data], oldest first
+var _blocking := false  # inside load_now() or load_sources_now(): the reads run at high priority
 var _cells_known := {}  # Vector2i -> true
 var _far_known := {}
 var _cell_dirs := {}  # Vector2i -> read_directory result
@@ -342,7 +348,7 @@ func _process(delta: float) -> void:
 		_poll_build(delta)  # a background build finishes outside the world too
 		return
 	_collect_tasks()
-	_drain_results()
+	_drain_results(maxi(frame_budget_usec, 1))
 	_check_replacements()
 	_poll_build(delta)
 	DebugScript.sync_hidden()
@@ -825,6 +831,7 @@ func _load_blocking(update: Callable, timeout_sec: float) -> Dictionary:
 	if not result.error.is_empty():
 		return result
 	_quiesce()
+	_blocking = true
 	var deadline := started + int(timeout_sec * 1000000.0)
 	update.call()
 	_timer = 0.0
@@ -849,6 +856,7 @@ func _load_blocking(update: Callable, timeout_sec: float) -> Dictionary:
 			WorkerThreadPool.wait_for_task_completion(_tasks.pop_back())
 		else:
 			OS.delay_usec(200)
+	_blocking = false
 	_update_shadows()
 	_update_settled()
 	result.ok = not result.timed_out
@@ -1159,6 +1167,8 @@ func _stop() -> void:
 	_unload_all()
 	_wait_tasks()
 	_loader.take()
+	_results.clear()
+	_section_reads.clear()
 	_requests.clear()
 	_dir_requests.clear()
 	_cell_dir_pending.clear()
@@ -1762,7 +1772,7 @@ func _read_directory(is_far: bool, cell: Vector2i) -> void:
 	(_far_dir_pending if is_far else _cell_dir_pending)[cell] = _token
 	if _streamer != null:
 		_streamer.set_directory_pending(is_far, cell, true)
-	_tasks.append(WorkerThreadPool.add_task(_loader.read_directory.bind(_cell_file(is_far, cell), _token), false, "Copia directory"))
+	_tasks.append(WorkerThreadPool.add_task(_loader.read_directory.bind(_cell_file(is_far, cell), _token), _blocking, "Copia directory"))
 
 
 func _request_section(record: _Record, revision: int) -> void:
@@ -1775,7 +1785,18 @@ func _request_section(record: _Record, revision: int) -> void:
 	_sync_stale(record)
 	var is_far := record.kind == "impostor"
 	var section := "collider" if record.kind == "collider" else "draw"
-	_tasks.append(WorkerThreadPool.add_task(_loader.read_section.bind(_cell_file(is_far, record.cell), record.path, section, _token), false, "Copia section"))
+	var read: Array = _section_reads.get_or_add(_cell_file(is_far, record.cell), [PackedStringArray(), PackedStringArray(), PackedInt64Array()])
+	read[0].append(record.path)
+	read[1].append(section)
+	read[2].append(_token)
+
+
+# Hands the sections requested since the last call to the workers, one task per file.
+func _start_section_reads() -> void:
+	for file in _section_reads:
+		var read: Array = _section_reads[file]
+		_tasks.append(WorkerThreadPool.add_task(_loader.read_sections.bind(file, read[0], read[1], read[2]), _blocking, "Copia sections"))
+	_section_reads.clear()
 
 
 # The streamer's records pass: freed records are unloaded, changed ones get their new quality.
@@ -1825,6 +1846,7 @@ func _apply_requests(changes: Dictionary) -> void:
 		if record.token != 0 or record.revision == revision:
 			continue
 		_request_section(record, revision)
+	_start_section_reads()
 
 
 # The directory revision of a record's cell (far cell for an impostor).
@@ -1882,8 +1904,15 @@ func _cancel_directory_reads() -> void:
 		_streamer.clear_pending()
 
 
-func _drain_results() -> void:
-	for item in _loader.take():
+# Handles what the workers have read, oldest first: everything, or in a regular frame as much as
+# fits into [param budget_usec] (at least one result); the rest waits for the next call.
+func _drain_results(budget_usec := LOAD_NOW_BUDGET_USEC) -> void:
+	_results.append_array(_loader.take())
+	var deadline := Time.get_ticks_usec() + budget_usec
+	var handled := 0
+	while handled < _results.size() and (handled == 0 or Time.get_ticks_usec() < deadline):
+		var item: Array = _results[handled]
+		handled += 1
 		var token: int = item[0]
 		var data: Dictionary = item[1]
 		if _dir_requests.has(token):
@@ -1896,6 +1925,8 @@ func _drain_results() -> void:
 			record.token = 0
 			_on_section(record, data)
 			_sync_stale(record)  # read from an older directory: requested again by the next update
+	_results = _results.slice(handled) if handled < _results.size() else []
+	_start_section_reads()
 
 
 func _on_directory(is_far: bool, cell: Vector2i, directory: Dictionary) -> void:
