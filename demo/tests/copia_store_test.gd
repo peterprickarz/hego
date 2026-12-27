@@ -579,6 +579,10 @@ func run() -> void:
 	var cold_events := []
 	cold.group_added.connect(func(info: Dictionary) -> void: cold_events.append("add"))
 	cold.group_removed.connect(func(info: Dictionary) -> void: cold_events.append("remove"))
+	# What the store will load, as a game asks for it beforehand.
+	var named := [grass_path, tree_path, rock_path]
+	named.sort()
+	check(Array(cold.object_paths()) == named, "object_paths: %s, expected %s" % [cold.object_paths(), named])
 	var loaded: Dictionary = cold.load_now(CENTRE)
 	check(loaded.ok and not loaded.timed_out and loaded.error == "", "load_now ok: %s" % [loaded])
 	var cold_live := {}

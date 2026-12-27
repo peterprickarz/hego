@@ -729,6 +729,17 @@ func cell_points(rect := Rect2(), sets := PackedStringArray(), exclude := Packed
 	return _native_static("CopiaSets", "cell_points", [data_directory, cell_size, rect, PackedStringArray(sets), PackedStringArray(exclude)])
 
 
+## Paths of every object the store's points name, sorted. The store loads them on the main thread
+## when it first needs them; a game can load them in the background before that, for example
+## while the rest of a level enters the tree.
+func object_paths() -> PackedStringArray:
+	if not _scanned:
+		for entry in _list_built():
+			for path in entry.objects:
+				_dir_paths[path] = true
+	return PackedStringArray(_all_object_paths())
+
+
 ## The descriptor of every known object path that resolves: the object paths of the set files and
 ## of the built cells (both from the index files).
 func descriptors() -> Dictionary:

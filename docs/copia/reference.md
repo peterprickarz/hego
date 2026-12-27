@@ -189,6 +189,7 @@ and for the reads in flight, so the directory has one writer and no reader while
 | `list_sets() -> PackedStringArray`, `remove_set(name) -> Dictionary` | `remove_set` returns `{cells, build}` and rebuilds the cells the set had content in. |
 | `set_summary() -> Array` | `[{set, cells, instances}]`, one entry per set with points, sorted by name: the cells it has points in and its point count, from the sets index in one call (`CopiaSets.cell_points`); no per-cell file is opened. |
 | `read_points(rect, sets := [], exclude := []) -> Dictionary` | `CopiaSets.read_points` on the store. |
+| `object_paths() -> PackedStringArray` | Paths of every object the store's points name, sorted. The store loads them on the main thread when it first needs them. A game can load them in the background before that, for example with `ResourceLoader.load_threaded_request()` while the rest of a level enters the tree. |
 | `descriptors() -> Dictionary` | `{object_path: descriptor}` for every known object path that resolves. |
 | `get_last_build() -> Dictionary` | Result of the last background build: the `CopiaBuild.build_cells` result plus `stale` (the stale cells it computed when given none) and `usec` (its time on the build thread). |
 
