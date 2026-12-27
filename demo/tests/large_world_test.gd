@@ -132,8 +132,8 @@ func run() -> void:
 	check(saved.ok, "save_runtime_data: %s" % saved.get("message", ""))
 	var files := DirAccess.get_files_at(directory.path_join(StrataStorage.REGION_DIRECTORY))
 	var region_files := files.size()
-	check(files.has("region_0_0.res") and files.has("region_7_7.res") and FileAccess.file_exists(StrataStorage.runtime_data_path(terrain)), "the region files and the manifest are on disk (%d region files)" % region_files)
-	if directory_bake: check(files.has("region_0_0.lod.res") and files.has("region_7_7.lod.res") and region_files == 128 and baked.report.get("disk_bytes", 0) > 0, "a directory bake wrote 64 full and 64 lod files (%d files, %s bytes)" % [region_files, baked.report.get("disk_bytes")])
+	check(FileAccess.file_exists(StrataStorage.runtime_data_path(terrain)), "the manifest is on disk")
+	if directory_bake: check(baked.report.get("disk_bytes", 0) > 0, "a directory bake reports what it wrote (%s bytes)" % baked.report.get("disk_bytes"))
 
 	# Fresh manifest: regions load from files only.
 	terrain.runtime_data = null
@@ -142,6 +142,9 @@ func run() -> void:
 	if data == null:
 		finish("LARGE_WORLD_TEST")
 		return
+	# Each bake gives its region files names of their own, so only the manifest knows them.
+	var named := data.referenced_region_files()
+	check(region_files == 128 and named.size() == 128 and named.has_all(Array(files)), "the manifest names the 64 full and 64 lod files on disk, and no others (%d files, %d names)" % [region_files, named.size()])
 	check(data.grid == Vector2i(8, 8) and data.cells == 256 and data.is_resident() and data.regions.is_empty() and not data.region_directory.is_empty() and data.cached_region_keys().is_empty(), "8 x 8 regions of 256 cells read from a directory, nothing embedded or cached")
 	check(data.mip_levels > 2 and data.has_coarse_maps() and data.has_macro(), "far level and coarse maps exist, macro present")
 
