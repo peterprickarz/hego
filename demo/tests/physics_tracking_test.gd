@@ -2,7 +2,7 @@ extends "res://tests/runtime_test_base.gd"
 ## StrataCollision and StrataNavigation follow a tracked target on a synthetic 1 km
 ## terrain (ARTIFICIAL noise heights and a hole; a test fixture, not a game asset): a
 ## target crosses it in fast steps; resident chunk/tile counts stay within their budgets,
-## the target's chunk/tile is always resident, far ones are evicted, results for tiles
+## the target's chunk/tile is always resident, the other chunks follow one per tick, far ones are evicted, results for tiles
 ## the target left are dropped, and the per-tick cost is logged.
 
 const SIDE := 1024
@@ -54,6 +54,7 @@ func run() -> void:
 	target.name = "Target"
 	world.add_child(target)
 	await test_collision()
+	test_deferred_chunks()
 	await test_navigation()
 	test_multi_collision()
 	await test_multi_navigation()
@@ -98,12 +99,15 @@ func test_collision() -> void:
 		last_chunk = chunk
 		always_resident = always_resident and collision.get_resident_chunks().has(chunk) and collision.collision_status_at(position) != StrataRuntimeData.Status.NOT_RESIDENT
 		within_budget = within_budget and collision.get_resident_chunks().size() <= 12
-		# Everything resident is at least as near as the nearest chunk that is not resident but wanted.
+		# Everything planned (resident or left for the next ticks) is at least as near as the nearest wanted chunk left out.
+		var planned: Array[Vector2i] = collision.get_resident_chunks()
+		planned.append_array(collision._deferred)
+		within_budget = within_budget and planned.size() <= 12
 		var worst_resident := 0.0
-		for key in collision.get_resident_chunks() if replanned else []:
+		for key in planned if replanned else []:
 			worst_resident = maxf(worst_resident, collision._chunk_distance(key, chunk, position))
 		for key in collision.chunks_in_local_rect(Rect2(position - Vector2.ONE * 96.0, Vector2.ONE * 192.0)) if replanned else []:
-			if not collision.get_resident_chunks().has(key) and collision._chunk_distance(key, chunk, position) < worst_resident - 0.001:
+			if not planned.has(key) and collision._chunk_distance(key, chunk, position) < worst_resident - 0.001:
 				farthest_ok = false
 		position += step
 	check(always_resident, "the target's chunk is resident after every tick, however fast it moves")
@@ -111,10 +115,15 @@ func test_collision() -> void:
 	check(farthest_ok, "only the farthest wanted chunks are left out when the budget is short")
 	var stats := collision.get_stats()
 	check(stats.evictions > 0 and not collision.get_resident_chunks().has(Vector2i(0, 0)), "chunks far behind the target were evicted (%d evictions)" % stats.evictions)
-	check(stats.resident_chunks == collision.get_resident_chunks().size() and stats.resident == stats.resident_chunks and stats.pending == 0 and stats.last_prepare_ms > 0.0, "collision stats are consistent: %s" % [stats])
+	check(stats.resident_chunks == collision.get_resident_chunks().size() and stats.resident == stats.resident_chunks and stats.last_prepare_ms > 0.0, "collision stats are consistent: %s" % [stats])
 	print("physics_tracking: collision %d re-plans, avg %.1f ms, worst %.1f ms (max_resident_chunks 12, radius 96, 64-cell chunks)" % [ticks, total_ms / maxf(ticks, 1), worst_ms])
 
-	# Standing still costs a lookup, not a build.
+	# Standing still builds what the last re-plan left for later, then costs a lookup, not a build.
+	var left: int = collision.get_stats().pending
+	for index in range(left):
+		collision.tick()
+	check(collision.get_stats().pending == 0 and collision.get_stats().builds == int(stats.builds) + left, "standing still builds the %d chunks left for later, one per tick" % left)
+	check(collision.get_resident_chunks().size() == mini(12, collision.chunks_in_local_rect(Rect2(local_of(target.position) - Vector2.ONE * 96.0, Vector2.ONE * 192.0)).size()), "the resident set is then complete (%d chunks)" % collision.get_resident_chunks().size())
 	var builds_before: int = collision.get_stats().builds
 	var t1 := Time.get_ticks_usec()
 	for index in range(1000):
@@ -141,6 +150,110 @@ func test_collision() -> void:
 	var region := collision.prepare_region(Rect2(0, 0, 10, 10))
 	check(region.ok and collision.get_resident_chunks().size() == 1 and collision.get_stats().tracked == false, "prepare_region still works with tracking off")
 	collision.queue_free()
+
+## A collision node on which one chunk cannot be built.
+class BrokenChunk:
+	extends StrataCollision
+	var broken := Vector2i(-1, -1)
+	func _build_chunk(key: Vector2i) -> Dictionary:
+		return {} if key == broken else super(key)
+
+func sorted_chunks(collision: StrataCollision) -> Array[Vector2i]:
+	var keys := collision.get_resident_chunks()
+	keys.sort()
+	return keys
+
+## The chunks near a target exist after its tick, the others follow one per tick, nearest first,
+## and end as the set a re-plan without track_immediate's limit builds at once.
+func test_deferred_chunks() -> void:
+	var here := Vector2(10.0, 20.0)
+	var actor := make_actor("Deferred", here)
+	var direct := make_collision(40, 96.0)
+	direct.track_immediate = 1000.0
+	direct.track_target = direct.get_path_to(actor)
+	direct.tick()
+	check(direct.get_stats().pending == 0 and direct.get_resident_chunks().size() >= 9, "a large track_immediate builds everything on the first tick (%d chunks)" % direct.get_resident_chunks().size())
+	var collision := make_collision(40, 96.0)
+	collision.track_target = collision.get_path_to(actor)
+	collision.tick()
+	var near_ok := true
+	for key in direct.get_resident_chunks():
+		near_ok = near_ok and collision.get_resident_chunks().has(key) == (collision._chunk_gap(key, here) <= collision.track_immediate)
+	var left: int = collision.get_stats().pending
+	check(near_ok and left > 0 and left + collision.get_resident_chunks().size() == direct.get_resident_chunks().size(), "the first tick builds the chunks within track_immediate and leaves %d for later" % left)
+	var one_each := true
+	var nearest_first := true
+	var last_gap := 0.0
+	for index in range(left):
+		var before := collision.get_resident_chunks()
+		collision.tick()
+		var added := collision.get_resident_chunks().filter(func(key: Vector2i) -> bool: return not before.has(key))
+		one_each = one_each and added.size() == 1
+		for key in added:
+			nearest_first = nearest_first and collision._chunk_gap(key, here) >= last_gap
+			last_gap = collision._chunk_gap(key, here)
+	check(one_each and nearest_first, "then one chunk per tick, nearest first")
+	check(collision.get_stats().pending == 0 and sorted_chunks(collision) == sorted_chunks(direct), "the set is the one built at once")
+
+	# A target that crosses a chunk line on every tick re-plans each time and still gets every chunk.
+	var line := data.lattice_to_local(Vector2(collision.get_chunk_cells(collision.chunk_at_local(here)).position)).x
+	collision.clear()
+	for index in range(20):
+		place_node(actor, Vector2(line + (0.5 if index % 2 == 0 else -0.5), here.y))
+		collision.tick()
+	check(collision.get_stats().pending == 0, "re-planning on every tick does not hold up the other chunks (%d left)" % collision.get_stats().pending)
+	direct.queue_free()
+
+	# Explicit requests while chunks are left: the budget counts them, a replaced or released area stays so.
+	place_node(actor, here)
+	collision.clear()
+	collision.tick()
+	left = collision.get_stats().pending
+	collision.max_resident_chunks = collision.get_resident_chunks().size() + left
+	collision.tick()
+	var far_rect := Rect2(400.0, 400.0, 10.0, 10.0)
+	check(not collision.prepare_region(far_rect, true).ok, "a request beside the chunks still to be built is rejected when both exceed the budget")
+	var corner: Vector2i = collision._deferred[0]
+	var cells := collision.get_chunk_cells(corner)
+	collision.release_region(Rect2(data.lattice_to_local(Vector2(cells.position) + Vector2.ONE), Vector2.ONE))
+	for index in range(left): collision.tick()
+	check(collision.get_stats().pending == 0 and not collision.get_resident_chunks().has(corner), "a released chunk that was still to be built stays away")
+	collision.clear()
+	collision.tick()
+	check(collision.get_stats().pending > 0 and collision.prepare_region(far_rect).ok, "fixture: an area replaces the set while chunks are left")
+	for index in range(left): collision.tick()
+	check(collision.get_resident_chunks() == collision.chunks_in_local_rect(far_rect), "prepare_region() makes exactly its area resident")
+	collision.queue_free()
+
+	# One chunk that cannot be built holds up no other and is tried again.
+	var broken := BrokenChunk.new()
+	broken.chunk_cells = REGION_CELLS
+	broken.max_resident_chunks = 40
+	broken.track_radius = 96.0
+	broken.data = data
+	world.add_child(broken)
+	broken.track_target = broken.get_path_to(actor)
+	broken.tick()
+	broken.broken = broken._deferred[-1]
+	left = broken.get_stats().pending
+	for index in range(left + 4): broken.tick()
+	check(broken.get_stats().pending == 1 and not broken.get_resident_chunks().has(broken.broken), "only the chunk that cannot be built is left (%d)" % broken.get_stats().pending)
+	broken.broken = Vector2i(-1, -1)
+	broken.tick()
+	check(broken.get_stats().pending == 0, "it is built once it can be")
+	broken.queue_free()
+
+	# With look_ahead both the point ahead and the actor itself have ground around them at once.
+	var mover := make_actor("DeferredMover", Vector2(-2.0, 32.0), true) as CharacterBody3D
+	mover.velocity = Vector3(-80.0, 0.0, 0.0)
+	var ahead := make_collision(40, 96.0)
+	ahead.look_ahead = 1.0
+	ahead.track_target = ahead.get_path_to(mover)
+	ahead.tick()
+	check(ahead.get_resident_chunks().has(ahead.chunk_at_local(Vector2(2.0, 32.0))) and ahead.get_resident_chunks().has(ahead.chunk_at_local(Vector2(-82.0, 32.0))), "with look_ahead the chunk beside the actor exists as well as the one ahead")
+	ahead.queue_free()
+	actor.free()
+	mover.free()
 
 func wait_navigation_idle(navigation: StrataNavigation) -> int:
 	var frames := 0

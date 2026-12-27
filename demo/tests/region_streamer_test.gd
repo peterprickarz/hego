@@ -2,7 +2,8 @@ extends "res://tests/runtime_test_base.gd"
 ## StrataRegionStreamer policy against a recording stand-in for the renderer (Phase B, D2):
 ## tiers by distance, slot caps with the nearest winning, hysteresis, eviction when the camera
 ## moves, loads_per_frame, and that external data reaches the renderer only through
-## StrataRuntimeData.poll_regions(). Synthetic 16 x 16 grid of 16-cell regions over 256 m.
+## StrataRuntimeData.poll_regions(). binds_per_frame spreads the binds of a moving camera, not
+## those of a jump, and ends with the same regions. Synthetic 16 x 16 grid of 16-cell regions over 256 m.
 
 const DIRECTORY := "../build/test-scratch/region_streamer"
 const EXTENT := 16.0
@@ -147,7 +148,7 @@ func run() -> void:
 	streamer.far_slots = 20
 	streamer.start(source, materials)
 	var jitter := Vector2(137.3, 139.1)
-	streamer.update(jitter)
+	settle(jitter)
 	check(stub.level_count(0) == 6 and stub.level_count(2) == 20, "slot caps hold (%d / %d)" % [stub.level_count(0), stub.level_count(2)])
 	var worst_near := 0.0
 	var best_far := INF
@@ -199,6 +200,8 @@ func run() -> void:
 	check(stub.levels.get(Vector2i(15, 15), -1) == 0 and stub.levels.get(Vector2i(0, 0), -1) == -1, "the opposite corner follows")
 	streamer.stop()
 	check(stub.levels.is_empty() and not streamer.is_started(), "stop releases every region")
+
+	binds_are_spread(materials)
 
 	# External data: loads are throttled and bound only on poll.
 	var folder := scratch()
@@ -289,6 +292,15 @@ func run() -> void:
 	check(external.cached_region_keys().size() == stub.levels.size(), "the cache holds exactly the bound regions (%d vs %d)" % [external.cached_region_keys().size(), stub.levels.size()])
 	check(streamer.stats().lod_loaded + streamer.stats().full_loaded == stub.levels.size(), "lod and full counts cover the cache")
 	check(external.cache_bytes() > 0 and streamer.stats().cached == stub.levels.size(), "cache bytes and stats agree")
+	# A load that arrives for a region outside both tiers (the camera left it meanwhile) is not kept.
+	var evictions: int = streamer.stats().evictions
+	check(external.request_region(Vector2i(0, 0), 2), "fixture: a load of a region outside both tiers starts")
+	for frame in range(600):
+		await process_frame
+		streamer.update(edge_point)
+		if not external.is_region_pending(Vector2i(0, 0)): break
+	check(not external.is_region_pending(Vector2i(0, 0)) and not external.has_cached_region(Vector2i(0, 0), 2) and streamer.stats().evictions == evictions + 1, "a load that arrives outside both tiers is evicted at once")
+	await missing_region_keeps_the_limit(folder, materials)
 	# Without far mips there is no far tier.
 	var flat := external.duplicate_runtime(false)
 	flat.mip_levels = 1
@@ -296,6 +308,77 @@ func run() -> void:
 	check(streamer.start(source, materials) and stub.residency.far_slots == 0, "no far mips, no far slots")
 	terrain_bake_is_not_saved(flat)
 	finish("region_streamer_test")
+
+## Updates at [param point] until nothing is bound any more; returns the binds of each update.
+func settle(point: Vector2) -> Array[int]:
+	var result: Array[int] = []
+	for index in range(400):
+		var before := stub.count("bind")
+		streamer.update(point)
+		if stub.count("bind") == before: break
+		result.append(stub.count("bind") - before)
+	return result
+
+func binds_are_spread(materials: Array[StrataMaterial]) -> void:
+	var start := Vector2(136.0, 136.0)
+	var moved := Vector2(148.0, 136.0)  # less than a region: no jump
+	var far_away := Vector2(40.0, 40.0)
+	camera.position = Vector3(start.x, 50.0, start.y)
+	# The regions each stage ends with when nothing is held back.
+	var expected := []
+	make_streamer(data)
+	streamer.binds_per_frame = 100000
+	streamer.start(source, materials)
+	for point: Vector2 in [start, moved, far_away]:
+		settle(point)
+		expected.append(stub.levels.duplicate())
+	for limit: int in [1, 3]:
+		make_streamer(data)
+		streamer.binds_per_frame = limit
+		streamer.start(source, materials)
+		check(stub.levels == expected[0], "limit %d: the start binds every loaded region at once" % limit)
+		var steps: Array[int] = []
+		var kept := true
+		for index in range(400):
+			var before := stub.count("bind")
+			streamer.update(moved)
+			if stub.count("bind") == before: break
+			steps.append(stub.count("bind") - before)
+			for xy in expected[0]:
+				if expected[1].has(xy) and not stub.levels.has(xy): kept = false
+		check(steps.size() > 3 and steps.max() == limit and steps.slice(0, -1).min() == limit, "limit %d: a moving camera binds that many regions per update (%s)" % [limit, steps])
+		check(stub.levels == expected[1], "limit %d: the updates end with the same regions and tiers as without a limit" % limit)
+		check(kept, "limit %d: a region needed before and after the move is bound throughout" % limit)
+		streamer.update(far_away)
+		check(stub.levels == expected[2], "limit %d: a jump binds every loaded region in one update" % limit)
+	# A changed radius takes effect without the camera moving.
+	streamer.near_radius = 20.0
+	settle(far_away)
+	check(stub.level_count(0) == within(far_away, 20.0 * streamer.hysteresis).size(), "a smaller near radius takes effect at the next update (%d near)" % stub.level_count(0))
+
+## A region whose file is missing never binds; the start still ends, and binds are spread from then on.
+func missing_region_keeps_the_limit(folder: String, materials: Array[StrataMaterial]) -> void:
+	var lost := Vector2i(8, 8)
+	for file: String in [StrataRuntimeData.REGION_FILE, StrataRuntimeData.LOD_REGION_FILE]: DirAccess.remove_absolute(folder.path_join(file % [lost.x, lost.y]))
+	var damaged := ResourceLoader.load(folder.path_join("runtime_data.res"), "", ResourceLoader.CACHE_MODE_IGNORE) as StrataRuntimeData
+	var point := Vector2(136.0, 136.0)
+	camera.position = Vector3(point.x, 50.0, point.y)
+	make_streamer(damaged)
+	streamer.start(source, materials)
+	var wanted := within(point, 88.0).size() - 1
+	for frame in range(1500):
+		await process_frame
+		streamer.update(point)
+		if stub.levels.size() == wanted: break
+	streamer.update(point)
+	check(stub.levels.size() == wanted and damaged.is_region_missing(lost), "every region but the missing one is bound (%d of %d)" % [stub.levels.size(), wanted])
+	var most := 0
+	for frame in range(120):
+		var before := stub.count("bind")
+		streamer.update(point + Vector2(12.0, 0.0))
+		most = maxi(most, stub.count("bind") - before)
+		await process_frame
+	check(most == 1, "a missing region does not lift the limit (%d binds in one update)" % most)
 
 static func saves_data(packed: PackedScene, node_name: String) -> bool:
 	var state := packed.get_state()

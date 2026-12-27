@@ -2,7 +2,9 @@ extends SceneTree
 ## Contract of StrataSurfaceCache's page addressing. The script side (page_key, page_rect,
 ## lookup_params, lookup_layout, request keys) is held against the lookup of
 ## shaders/strata_virtual_texture.gdshaderinc and the key packing of the feedback pass, both
-## repeated here in script. Nothing is evaluated on the GPU. Runs headless in about a second.
+## repeated here in script. The per-frame bookkeeping (stale pages of a rectangle, the height pages
+## under the requested ones, the slot to evict) is held against its plain definition. Nothing is
+## evaluated on the GPU. Runs headless in about a second.
 var failures := 0
 var checks := 0
 
@@ -19,6 +21,76 @@ func shader_table_texel(position: Vector2, mip: int, params: Vector4, layout: Ve
 	var grid := position / (params.x * pow(2.0, float(mip)))
 	var page := Vector2i(floori(grid.x / params.y), floori(grid.y / params.y))
 	return page - Vector2i(layout.x >> mip, layout.y >> mip)
+
+func random_pages(cache: StrataSurfaceCache, bounds: Rect2, count: int, random: RandomNumberGenerator) -> Array[Vector3i]:
+	var result: Array[Vector3i] = []
+	for index in count: result.append(cache.page_key(bounds.position + bounds.size * Vector2(random.randf(), random.randf()), random.randi_range(0, cache.top_mip)))
+	return result
+
+## invalidate() marks the resident pages whose slot, with the cell it reads beyond, meets the rectangle.
+func stale_pages(cache: StrataSurfaceCache, bounds: Rect2) -> void:
+	var random := RandomNumberGenerator.new(); random.seed = 11
+	for page in random_pages(cache, bounds, 600, random): cache._resident[page] = 0
+	var wrong := 0
+	var marked := 0
+	for index in 200:
+		var rect := Rect2(bounds.position + bounds.size * Vector2(random.randf_range(-0.1, 1.0), random.randf_range(-0.1, 1.0)), Vector2(random.randf_range(0.1, 300.0), random.randf_range(0.1, 300.0)))
+		# Every other one on page lines.
+		if index % 2 == 0: rect = Rect2(rect.position.snappedf(4.0), rect.size.snappedf(4.0) + Vector2(4.0, 4.0))
+		cache._dirty.clear()
+		cache.invalidate(rect)
+		marked += cache._dirty.size()
+		for page: Vector3i in cache._resident:
+			if cache._dirty.has(page) != cache.page_rect(page).grow(cache.level_texel(page.z) * (StrataSurfaceCache.BORDER + 1)).intersects(rect): wrong += 1
+	check(wrong == 0 and marked > 1000, "a changed rectangle marks exactly the pages it touches (%d wrong of %d marked)" % [wrong, marked])
+	cache._resident.clear()
+	cache._dirty.clear()
+
+## pages_covering(): the page itself near the camera, else its ancestor at the far mip, also when
+## the camera, the far mip or the pool pressure changed since the page was last asked for.
+func covering_pages(cache: StrataSurfaceCache, bounds: Rect2) -> void:
+	var random := RandomNumberGenerator.new(); random.seed = 12
+	var pages := random_pages(cache, bounds, 300, random)
+	var wrong := 0
+	for index in 12:
+		var eye := bounds.position + bounds.size * Vector2(random.randf(), random.randf())
+		var far_mip := index / 4
+		cache.pressure_bias = 0.4 if index % 4 == 3 else 0.0
+		var expected := {}
+		for page in pages:
+			var rect := cache.page_rect(page)
+			var mip := page.z if eye.clamp(rect.position, rect.end).distance_to(eye) <= 200.0 else clampi(maxi(page.z + ceili(cache.pressure_bias), far_mip), page.z, cache.top_mip)
+			expected[cache.page_key(rect.get_center(), mip)] = true
+		var covering := cache.pages_covering(pages, Vector3(eye.x, 0.0, eye.y), 200.0, far_mip)
+		if covering.size() != expected.size() or not covering.all(func(page: Vector3i) -> bool: return expected.has(page)): wrong += 1
+	check(wrong == 0, "the height pages under the requested ones (%d of 12 requests wrong)" % wrong)
+	cache.pressure_bias = 0.0
+
+## _next_evictable() is always the least recently requested slot off the screen, over frames in
+## which slots are requested again, and -1 only without one.
+func evicted_slots(cache: StrataSurfaceCache) -> void:
+	var random := RandomNumberGenerator.new(); random.seed = 13
+	var wrong := 0
+	var evicted := 0
+	var none := 0
+	for slot in cache.pool_pages: cache._slot_used[slot] = -random.randi_range(0, 60)
+	for frame in range(1, 160):
+		cache._frame = frame
+		for index in random.randi_range(0, 90): cache._slot_used[random.randi_range(0, cache.pool_pages - 1)] = frame
+		if frame % 16 == 0: cache._slot_used.fill(frame)  # everything on screen
+		for index in random.randi_range(1, 60):
+			var oldest := frame
+			for used in cache._slot_used: oldest = mini(oldest, used)
+			var slot := cache._next_evictable()
+			if slot < 0:
+				none += 1
+				if oldest <= frame - cache._on_screen_frames: wrong += 1
+				break
+			evicted += 1
+			if cache._slot_used[slot] != oldest or oldest > frame - cache._on_screen_frames: wrong += 1
+			cache._slot_used[slot] = frame
+	check(wrong == 0 and evicted > 1000 and none > 0, "the slot to evict is the least recently requested one off the screen (%d wrong of %d, %d times none)" % [wrong, evicted, none])
+	cache._slot_used.fill(-1000)
 
 func run() -> void:
 	var cache := StrataSurfaceCache.new()
@@ -54,6 +126,9 @@ func run() -> void:
 	check(not cache.configure(Rect2(0.0, 0.0, 100000.0, 100000.0), 128.0, 64, 256), "a page table beyond MAX_TABLE_SIZE is refused")
 	check("surface_cache_page_size" in str(cache.stats.get("status", "")), "the refusal names the settings to change")
 	check(cache.configure(bounds, 16.0, 64, 256), "a fitting layout is accepted after a refused one")
+	stale_pages(cache, bounds)
+	covering_pages(cache, bounds)
+	evicted_slots(cache)
 	# Settings keep invalid values out.
 	var settings := StrataRenderSettings.new()
 	var filter: int = settings.surface_cache_filter

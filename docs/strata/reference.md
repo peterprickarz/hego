@@ -200,8 +200,10 @@ an update remain stale and appear in the update report; reconfigure them to reco
 | `follow_terrain` | `StrataCollision`, `StrataNavigation` | use and follow the parent terrain's bake when `data` is empty (default on) |
 | `track_target` / `track_targets` / `track_group` | `StrataCollision`, `StrataNavigation` | actors that need ground or navigation: one path, an array of paths, and a scene group whose Node3D members are tracked (re-scanned when the group size changes, and every 30 ticks); all are combined, duplicates and invalid paths skipped |
 | `track_radius` / `look_ahead` | `StrataCollision`, `StrataNavigation` | metres kept around each actor (default 96); seconds of velocity added to an actor's planning point (default 0, velocity of a CharacterBody3D or RigidBody3D, else measured between ticks) |
+| `track_immediate` | `StrataCollision` | chunks within this many metres of an actor (default 24) are built on the physics tick on which it enters a new chunk, the rest of `track_radius` one per tick, nearest first; the actor's own chunk is always built at once |
 | `auto_prepare` / `auto_bake` | `StrataCollision` / `StrataNavigation` | without any tracked actor, cover the whole terrain when it fits the chunk or tile budget, otherwise warn once (default on) |
 | `auto_start` | `StrataRegionStreamer` | start on ready from the parent terrain's bake and materials, with a sibling `StrataRenderer` and the viewport camera when unset (default on; never in the editor or headless) |
+| `loads_per_frame` / `binds_per_frame` | `StrataRegionStreamer` | region files requested per frame (default 2); loaded regions handed to the renderer per frame (default 1), which spreads the uploads while the camera moves. At the start and after a jump of more than one region every loaded region is handed over at once |
 
 ## Regions
 
@@ -602,14 +604,15 @@ fine mip bilinearly; Columns reads it per cell (flat-topped columns whose walls 
 column's texel darkened by `parallax_wall_shade`). `parallax_min_level` sets the finest mip
 read (no finer than `surface_cache_height_min_mip`, the finest the height cache holds),
 `parallax_radius` the fade distance, `parallax_steps` the step limit (one step per cell
-crossed, plus five to refine the hit) and `parallax_debug` shows hit height and walls (1) or
-mip and step share (2). With displacement off the whole relief is marched. It moves only the
-position the material is evaluated at: no depth is written, nothing is cast into shadow maps,
-and readers of the cache see the mesh surface as before. Each step looks its page up in the
-page table; where a page the ray crosses is not resident the ray sees flat ground. Each mip
-holds the height maps point-sampled at mip 0, so on noisy scanned heights single texels stand
-out as spikes and the residual also contains the mesh's own sampling error; a filtered relief
-per mip would be needed before this is usable.
+crossed, plus three to refine the hit, five for Columns) and `parallax_debug` shows hit height
+and walls (1) or mip and step share (2). With displacement off the whole relief is marched. It
+moves only the position the material is evaluated at: no depth is written, nothing is cast into
+shadow maps, and readers of the cache see the mesh surface as before. A ray that stays on one
+page looks it up in the page table once, otherwise (and for Columns) each step does; where a
+page the ray crosses is not resident the ray sees flat ground. Each mip holds the height maps
+point-sampled at mip 0, so on noisy scanned heights single texels stand out as spikes and the
+residual also contains the mesh's own sampling error; a filtered relief per mip would be needed
+before this is usable.
 
 **Readers.** With `surface_cache_publish_globals` (default on) the cache is published as the
 `strata_cache_*` global shader parameters. The Strata plugin brings the project's

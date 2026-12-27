@@ -360,10 +360,13 @@ Collision is built in square chunks (`chunk_cells`, default 128 cells) and only 
 - `max_resident_chunks` (default 64) caps how many chunks exist at once. If the radius
   needs more, the chunks farthest from the target are left out; the chunk the target
   stands on is always built. With more actors on distinct chunks than the budget, the
-  budget is raised to that number (with one warning) so nobody falls through. The cost of
-  entering a chunk is a few milliseconds, paid on that physics frame.
+  budget is raised to that number (with one warning) so nobody falls through.
+- On entering a chunk, the chunks within `track_immediate` (default 24 m) of the target are
+  built on that physics frame and the others one per frame, nearest first, so the cost is
+  spread. Raise it when something needs the whole radius at once, for example a query far
+  from the target right after a teleport.
 - `get_stats()` reports `tracked`, `targets` (how many actors were tracked on the last
-  tick), `resident_chunks` and `evictions`.
+  tick), `resident_chunks`, `pending` (chunks still to be built) and `evictions`.
 - `collision_layer`, `collision_mask` and `physics_material` apply to every chunk.
 - After a new bake, `replace_data(terrain.runtime_data)` rebuilds the resident chunks
   and swaps them in together.
@@ -513,7 +516,9 @@ if streamer.start(terrain, terrain.editor_materials):
 
 The defaults suit most terrains: full detail within two and a half regions of the camera, a
 cheaper level out to eight. `near_radius`, `far_radius`, `near_slots`, `far_slots` and
-`loads_per_frame` tune that. A runtime scene saved with `StrataBake.save_runtime_scene()`
+`loads_per_frame` tune that. `binds_per_frame` (default 1) limits how many loaded regions go to
+the graphics card per frame while the camera moves; raise it when a fast camera outruns the
+full detail. A runtime scene saved with `StrataBake.save_runtime_scene()`
 carries the coarse maps, so it streams the same way; ship the `regions/` folder with it when
 the bake is too large to embed.
 
