@@ -353,7 +353,7 @@ func _show_select_hda_dialog() -> void:
 		HEGoLog.get_singleton().error(LOG_CATEGORY, "No 3D editor viewport to show the HDA picker in")
 		return
 
-	var picker_scene := preload("res://addons/hego/ui/asset_picker_dialog.tscn")
+	var picker_scene: PackedScene = load("res://addons/hego/ui/asset_picker_dialog.tscn")
 	var picker := picker_scene.instantiate()
 
 	# Parented to the viewport so the dialog lives as long as it is open.

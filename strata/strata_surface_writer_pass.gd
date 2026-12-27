@@ -22,13 +22,22 @@ var tiles_per_frame := 12
 ## Viewports kept at most (about 1 MB each for 128-cell pages). A tile holds its viewport for
 ## two frames.
 var max_viewports := 16
-## Viewports idle this long (seconds) are freed, except one.
-var idle_release_seconds := 5.0
+## Viewports idle this long (seconds) are freed, except one. Long in a game: creating one waits for
+## a separate rendering thread to finish its frame.
+var idle_release_seconds := 5.0 if Engine.is_editor_hint() else 300.0
 var registry: StrataSurfaceWriterRegistry
 ## Terrain node's global transform (translation and yaw).
-var terrain_transform := Transform3D.IDENTITY
+var terrain_transform := Transform3D.IDENTITY:
+	set(value):
+		if value == terrain_transform: return
+		terrain_transform = value
+		_overlaps.clear()
 ## Cell edge of the cache's mip 0 in metres.
-var texel := 1.0 / 128.0
+var texel := 1.0 / 128.0:
+	set(value):
+		if value == texel: return
+		texel = value
+		_overlaps.clear()
 var stats := {"tiles_last_frame": 0, "tiles_queued": 0, "tiles_total": 0, "viewports": 0, "gpu_ms_total": 0.0, "cpu_ms_total": 0.0, "measured_tiles": 0}
 ## Measures the viewports' render time (RenderingServer.viewport_set_measure_render_time):
 ## stats.gpu_ms_total / cpu_ms_total sum it over measured_tiles drawn tiles.
@@ -40,6 +49,10 @@ var _sets: Array[Dictionary] = []
 ## [level, cells: Rect2i]
 var _queue: Array = []
 var _queued := {}
+# overlaps() per slot (first cell and mip) for slots of _overlaps_size cells, until a writer changes.
+var _overlaps := {}
+var _overlaps_size := Vector2i.ZERO
+const _MAX_OVERLAPS := 16384
 ## Tile size in cells of the tiles queued last (the slot plus the apron).
 var _shape := Vector2i.ZERO
 ## Emitted with a terrain-local rectangle where writers changed.
@@ -73,7 +86,15 @@ func cell_rect_local(level: int, rect: Rect2i) -> Rect2:
 ## True when a writer touches the cells (one cell of margin).
 func overlaps(level: int, rect: Rect2i) -> bool:
 	if not has_writers(): return false
-	return registry.overlaps_xz(_local_to_global(cell_rect_local(level, rect.grow(1))))
+	if rect.size != _overlaps_size or _overlaps.size() > _MAX_OVERLAPS:
+		_overlaps_size = rect.size
+		_overlaps.clear()
+	var key := Vector3i(rect.position.x, rect.position.y, level)
+	var known: Variant = _overlaps.get(key)
+	if known != null: return known
+	var result := registry.overlaps_xz(_local_to_global(cell_rect_local(level, rect.grow(1))))
+	_overlaps[key] = result
+	return result
 
 
 ## Queues the tile of a page slot ([param rect]: its cells at mip [param level]) when a writer
@@ -280,4 +301,5 @@ func _global_to_local(bounds: AABB) -> Rect2:
 
 
 func _on_registry_changed(bounds: AABB) -> void:
+	_overlaps.clear()
 	writers_changed.emit(_global_to_local(bounds))

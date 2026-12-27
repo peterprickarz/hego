@@ -419,7 +419,7 @@ func parameters() -> Dictionary:
 		if parallax_min_level == value: return
 		parallax_min_level = value
 		emit_changed()
-## Most steps of one ray (one per cache cell it crosses, plus five to refine the hit).
+## Most steps of one ray (one per cache cell it crosses; three more refine the hit, five for Columns).
 @export_range(4, 64, 1) var parallax_steps := 24:
 	set(value):
 		if value < 4 or value > 64: return

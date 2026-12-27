@@ -166,6 +166,12 @@ signal runtime_regions_updated(regions: Array[Vector2i], areas: Array, coarse_ch
 ## the bake's spec no longer matches the terrain) leaves the bake stale and says why; it never
 ## falls back to a full bake on its own.
 @export var runtime_local_updates := false
+## Set by a game before the terrain is ready when it only plays the bake: the saved results of the
+## layers then stay in the storage directory, which saves their loading time and memory. Everything
+## that reads [member runtime_data] works as usual. The stack itself ([method sample_channel],
+## [method sample_height], the preview, a new bake) lacks those results until
+## [method StrataStorage.load_layers] loads them. Never saved with the scene.
+var playback_only := false
 ## Bakes the complete enabled stack at the region spacing with holes and navigation
 ## exclusions, publishes it (and saves it to the storage directory when there is one). Saved
 ## procedural results are baked as they are, so a reopened scene needs no recook first.
@@ -203,7 +209,8 @@ func _ready() -> void:
 	set_notify_transform(true)
 	child_order_changed.connect(_children_changed)
 	if StrataStorage.has_storage(self):
-		StrataStorage.load_layers(self)
+		if not playback_only:
+			StrataStorage.load_layers(self)
 		if runtime_data == null:
 			runtime_data = StrataStorage.load_runtime_data(self)
 	# Saved together with its layers, a fresh bake stays fresh after reload.

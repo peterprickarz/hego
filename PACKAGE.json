@@ -1,7 +1,7 @@
 {
   "format_version": 1,
   "package": "hego-strata-bundle",
-  "source_commit": "e5e2229e0c83be30b19743fc6019605c20f5b8d7",
+  "source_commit": "54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2",
   "addons": {"hego": "hego", "strata": "strata", "hego-strata": "hego_strata", "hego-terrain3d": "hego_terrain3d"},
   "requires": [],
   "external_requires": [{"name": "Terrain3D", "author": "TokisanGames", "url": "https://github.com/TokisanGames/Terrain3D", "addon_path": "addons/terrain_3d", "tested_version": "1.0.1", "installed_by": "user", "needed_by": ["hego-terrain3d"]}]

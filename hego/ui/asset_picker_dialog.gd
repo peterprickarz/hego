@@ -130,7 +130,8 @@ func pick_asset() -> String:
 
 # Static method to easily show asset picker
 static func show_asset_picker(parent: Node) -> String:
-	var picker_scene = preload("res://addons/hego/ui/asset_picker_dialog.tscn")
+	# Not preloaded: the scene uses this script, and loading the two on several threads fails on that loop.
+	var picker_scene: PackedScene = load("res://addons/hego/ui/asset_picker_dialog.tscn")
 	var picker = picker_scene.instantiate()
 	parent.add_child(picker)
 	

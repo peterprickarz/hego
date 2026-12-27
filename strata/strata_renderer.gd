@@ -499,6 +499,7 @@ func _configure(source: Node3D, materials: Array[StrataMaterial], height_spacing
 		push_error(_stats.refinement_status)
 		return false
 	var previous := {"active_crease_variant": _active_crease_variant, "active_shader_key": _active_shader_key, "hook_spec_applied": _hook_spec_applied, "hook_key_applied": _hook_key_applied, "hook_spec_bound": _hook_spec_bound, "light_code_applied": _light_code_applied, "source": _source, "runtime_mode": _runtime_mode, "runtime_bounds": _runtime_bounds, "spacing": _height_spacing, "materials": _materials, "mesher": _mesher, "shader": _shader_material, "bound_multiplier": _bound_displacement_multiplier, "compiled": _compiled_input, "stats": _stats.duplicate(true), "hole_image": _hole_image, "macro_image": _macro_image, "macro_bounds": _macro_bounds, "holes_enabled": _holes_enabled, "macro_enabled": _macro_enabled, "control_ids": _control_ids, "control_weights": _control_weights}
+	_drop_lod_update()  # it uses _mesher
 	_source = source
 	_runtime_mode = runtime_mode
 	_runtime_bounds = bounds
@@ -608,6 +609,7 @@ func _apply_wireframe_state() -> void:
 		_owns_wireframe = false
 
 func _exit_tree() -> void:
+	_drop_lod_update()
 	_unwatch_materials()
 	_release_surface_cache()
 	if _owns_preview_disable and is_instance_valid(_source) and not (_source as StrataTerrain3D).is_preview_enabled():
@@ -646,8 +648,14 @@ func _process(_delta: float) -> void:
 	_update_pixel_angle()
 	_update_surface_cache(local_camera)
 	if _refinement_requested() and _mesher != null and not _mesher.has_method("select_refined_patches") and _refinement_warning_emitted and not _lod_settings_dirty: return
-	if _lod_settings_dirty or not _last_camera.is_finite() or _last_camera.distance_to(Vector2(local_camera.x, local_camera.z)) >= _camera_update_threshold(_render_bounds) or _last_refinement_active != _refinement_zone_active() or not is_equal_approx(_last_projection_scale, _projection_scale()):
+	_stats.lod_updated_this_frame = _finish_lod_update()
+	var threshold := _camera_update_threshold(_render_bounds)
+	var travelled := _last_camera.distance_to(Vector2(local_camera.x, local_camera.z)) if _last_camera.is_finite() else INF
+	if _lod_settings_dirty or travelled >= threshold * 4.0 or Engine.is_editor_hint() and travelled >= threshold:
 		_stats.lod_updated_this_frame = force_lod_update()
+	elif travelled >= threshold * 0.8 or _last_refinement_active != _refinement_zone_active() or not is_equal_approx(_last_projection_scale, _projection_scale()):
+		# A little early, for the frames the selection takes on its thread.
+		_begin_lod_update()
 	_stats.process_cpu_ms = (Time.get_ticks_usec() - started) / 1000.0
 
 # ─────────────────────────────────────────────
@@ -842,6 +850,9 @@ func _release_feedback() -> void:
 	_vt_feedback = null
 	_stats.erase("surface_cache_feedback")
 
+## Turns every frame: the height cache takes new requests every second one.
+var _covering_turn := false
+
 ## The surface cache (StrataRenderSettings.surface_cache_enabled): created, configured over the
 ## terrain bounds, updated for what the screen reads, published and bound to the terrain shader.
 func _update_surface_cache(local_camera: Vector3) -> void:
@@ -920,7 +931,10 @@ func _update_surface_cache(local_camera: Vector3) -> void:
 		if vertex_displacement: near_radius = maxf(near_radius, _height_cache.relief_radius)
 		var lattice := float(_region_spec.get("spacing", 1.0)) if _region_spec is Dictionary else 1.0
 		var far_mip := clampi(floori(log(maxf(lattice * 0.5, _height_cache.texel) / _height_cache.texel) / log(2.0)), 0, _height_cache.top_mip)
-		_height_cache.set_requests(_height_cache.pages_covering(_surface_cache.requested_pages, local_camera, near_radius, far_mip))
+		# The requested pages change little from one frame to the next: every second frame will do in the game.
+		_covering_turn = not _covering_turn
+		if _covering_turn or Engine.is_editor_hint():
+			_height_cache.set_requests(_height_cache.pages_covering(_surface_cache.requested_pages, local_camera, near_radius, far_mip))
 	_height_cache.update(_shader_material, _variant_defines(creases, pixel_sampling), local_camera, _height_writer_pass)
 	_height_cache.publish(_source.global_transform, local_camera, 0.0, displacement_strength, render_settings.terrain_specular)
 	if _surface_cache_variant:
@@ -1508,6 +1522,7 @@ func refresh_heightfield() -> bool:
 			minimum = minf(minimum, stored_height)
 			maximum = maxf(maximum, stored_height)
 			image.set_pixel(x, z, Color(stored_height, 0.0, 0.0, 1.0))
+	_drop_lod_update()
 	var plan := _select_patch_plan(bounds, Vector2(camera_position.x, camera_position.z), Vector2(minimum, maximum))
 	if plan.is_empty() or not _prepare_patch_meshes(plan): return false
 	if not _install_height_image(image, bounds, _compiled_input): return false
@@ -1531,6 +1546,7 @@ func set_compiled_field(compiled: Dictionary) -> bool:
 	var validation: Dictionary = StrataLayerData.validate_dense(image)
 	if not validation.get("ok", false): return false
 	minimum = float(validation.min); maximum = float(validation.max)
+	_drop_lod_update()
 	var camera_position := _source.to_local(_camera.global_position) if is_instance_valid(_camera) else Vector3.ZERO
 	var plan := _select_patch_plan(bounds, Vector2(camera_position.x, camera_position.z), Vector2(minimum, maximum))
 	if plan.is_empty() or not _prepare_patch_meshes(plan): return false
@@ -2037,9 +2053,12 @@ func _get_configuration_warnings() -> PackedStringArray:
 		warnings.append("Near displacement geometry needs the updated native terrain extension. Rebuild/restart Godot, or disable displacement refinement.")
 	return warnings
 
-func _select_patch_plan(bounds: Rect2, camera_position: Vector2, height_range: Vector2 = Vector2(NAN, NAN)) -> Array:
+## [param scale] is _projection_scale() and [param active] _refinement_zone_active(), which look at the
+## camera: a caller on another thread passes what it asked before.
+func _select_patch_plan(bounds: Rect2, camera_position: Vector2, height_range: Vector2 = Vector2(NAN, NAN), scale := NAN, active: Variant = null) -> Array:
 	if not _validate_lod_parameters(bounds) or not camera_position.is_finite(): return []
-	var active := _refinement_zone_active(height_range)
+	if active == null: active = _refinement_zone_active(height_range)
+	if is_nan(scale): scale = _projection_scale()
 	var plan_stats: Dictionary = {}
 	plan_stats.refinement_supported = _mesher.has_method("select_refined_patches")
 	plan_stats.refinement_active = active
@@ -2067,7 +2086,7 @@ func _select_patch_plan(bounds: Rect2, camera_position: Vector2, height_range: V
 		var target := refinement_target_patch_size(bounds, cells_per_patch, displacement_vertex_spacing)
 		var guard := _camera_update_threshold(bounds, active)
 		var selection_radius := displacement_refinement_radius + guard
-		var result: Dictionary = _mesher.call("select_refined_patches", bounds, camera_position, min_patch_size, split_ratio * _projection_scale(), max_patches, target, selection_radius, displacement_refinement_budget)
+		var result: Dictionary = _mesher.call("select_refined_patches", bounds, camera_position, min_patch_size, split_ratio * scale, max_patches, target, selection_radius, displacement_refinement_budget)
 		if result.is_empty():
 			push_warning("Native near-displacement selection failed; previous visible patches retained.")
 			return []
@@ -2081,7 +2100,7 @@ func _select_patch_plan(bounds: Rect2, camera_position: Vector2, height_range: V
 		plan_stats.refinement_limited = bool(result.get("refinement_limited", false)) or plan_stats.refinement_depth_limited
 		plan_stats.refinement_status = "Limited by extra patch budget or depth" if plan_stats.refinement_limited else "Active"
 	else:
-		plan = _mesher.call("select_patches", bounds, camera_position, min_patch_size, split_ratio * _projection_scale(), max_patches)
+		plan = _mesher.call("select_patches", bounds, camera_position, min_patch_size, split_ratio * scale, max_patches)
 		plan_stats.base_patch_count = plan.size()
 	if plan.is_empty():
 		push_warning("Native LOD selector returned no valid patches; previous visible patch set retained.")
@@ -2108,7 +2127,64 @@ func _prepare_patch_meshes(plan: Array) -> bool:
 			_mesh_triangles[key] = mesh.surface_get_array_index_len(0) / 3
 	return true
 
+## A selection on its way: the task, and what it was asked and found. See _begin_lod_update().
+var _lod_task := -1
+var _lod_job: Dictionary = {}
+
+## Starts choosing the patches on a worker thread, which takes milliseconds with many patches;
+## _finish_lod_update() applies what changed on a later frame. While the camera moves evenly the
+## selection radius covers the distance it travels meanwhile.
+func _begin_lod_update() -> void:
+	if _lod_task != -1 or _mesher == null or not is_instance_valid(_source) or _shader_material == null: return
+	var camera_position := _source.to_local(_camera.global_position) if is_instance_valid(_camera) else Vector3.ZERO
+	_lod_job = {"camera": camera_position, "bounds": _render_bounds, "scale": _projection_scale(), "active": _refinement_zone_active(),
+		"material": _shader_material.get_instance_id(), "states": _patch_state.duplicate()}
+	_lod_task = WorkerThreadPool.add_task(_choose_patches.bind(_lod_job), true, "Strata patches")
+
+## On a worker thread: the selection and how it differs from the patches shown.
+func _choose_patches(job: Dictionary) -> void:
+	var camera_position: Vector3 = job.camera
+	var leaves := _select_patch_plan(job.bounds, Vector2(camera_position.x, camera_position.z), Vector2(NAN, NAN), job.scale, job.active)
+	var states: Dictionary = job.states
+	var keep: Dictionary = {}
+	var changed: Dictionary = {}
+	for leaf in leaves:
+		var origin: Vector2i = leaf.lattice_origin
+		var key := Vector4i(origin.x, origin.y, int(leaf.lattice_span), int(leaf.lattice_units))
+		keep[key] = leaf
+		var state: Variant = states.get(key)
+		if state == null or state.mesh != Vector3(float(leaf.size), float(leaf.stitch_mask), float(cells_per_patch)) or state.material != job.material or state.root_bounds != job.bounds: changed[key] = leaf
+	var gone: Array = []
+	for key in states:
+		if not keep.has(key): gone.append(key)
+	job["count"] = leaves.size()
+	job["changed"] = changed
+	job["gone"] = gone
+
+## Applies a finished selection. False while none is ready; a selection made for other settings is dropped.
+func _finish_lod_update() -> bool:
+	if _lod_task == -1 or not WorkerThreadPool.is_task_completed(_lod_task): return false
+	WorkerThreadPool.wait_for_task_completion(_lod_task)
+	_lod_task = -1
+	var job := _lod_job
+	_lod_job = {}
+	if int(job.count) == 0 or _lod_settings_dirty or job.bounds != _render_bounds or _shader_material == null or job.material != _shader_material.get_instance_id(): return false
+	if not _prepare_patch_meshes(job.changed.values()): return false
+	_last_camera = Vector2(job.camera.x, job.camera.z)
+	_last_projection_scale = job.scale
+	_last_refinement_active = job.active
+	_apply_patch_plan([], false, job)
+	return true
+
+## Waits for a selection on its way and forgets it: what it was compared with is about to change.
+func _drop_lod_update() -> void:
+	if _lod_task == -1: return
+	WorkerThreadPool.wait_for_task_completion(_lod_task)
+	_lod_task = -1
+	_lod_job = {}
+
 func force_lod_update() -> bool:
+	_drop_lod_update()
 	if _mesher == null or not is_instance_valid(_source) or _shader_material == null:
 		return false
 	var started := Time.get_ticks_usec()
@@ -2130,25 +2206,27 @@ func force_lod_update() -> bool:
 	_stats.last_lod_cpu_ms = (Time.get_ticks_usec() - started) / 1000.0
 	return true
 
-func _apply_patch_plan(leaves: Array, refresh_bounds: bool = false) -> void:
-	var keep: Dictionary = {}
+## [param job] holds the difference to the patches shown (_choose_patches()) instead of all [param leaves].
+func _apply_patch_plan(leaves: Array, refresh_bounds: bool = false, job := {}) -> void:
+	var keep: Dictionary = job.get("changed", {})
+	var triangles := int(_stats.triangles) if not job.is_empty() else 0
 	# Integer lattice keys avoid float/string formatting and stay exact for
 	# fractional world origins. Release first so a teleport can reuse the same
 	# bounded set of render instances without scene-tree allocation churn.
 	for leaf in leaves:
 		var origin: Vector2i = leaf.lattice_origin
 		keep[Vector4i(origin.x, origin.y, int(leaf.lattice_span), int(leaf.lattice_units))] = leaf
-	for key in _patches.keys():
-		if not keep.has(key):
+	for key in (job.gone if not job.is_empty() else _patches.keys()):
+		if not job.is_empty() or not keep.has(key):
 			var released: MeshInstance3D = _patches[key]
 			released.visible = false
+			if not job.is_empty(): triangles -= int(_mesh_triangles[_patch_state[key].mesh])
 			_patches.erase(key)
 			_patch_state.erase(key)
 			if _patch_pool.size() < get_patch_capacity():
 				_patch_pool.append(released)
 			else:
 				released.free()
-	var triangles := 0
 	var allocated := 0; var reused := 0; var retained := 0; var changed := 0
 	var material_id := _shader_material.get_instance_id()
 	for key in keep:
@@ -2166,6 +2244,7 @@ func _apply_patch_plan(leaves: Array, refresh_bounds: bool = false) -> void:
 		else:
 			instance = _patches[key]; retained += 1
 		var state: Dictionary = {} if fresh else _patch_state[key]
+		if not fresh and not job.is_empty(): triangles -= int(_mesh_triangles[state.mesh])
 		var material_changed: bool = fresh or state.get("material") != material_id
 		var mesh_changed: bool = fresh or state.get("mesh") != cache_key
 		var bounds_changed: bool = fresh or state.get("root_bounds") != _render_bounds
@@ -2302,6 +2381,7 @@ func set_regions(spec: Dictionary, regions: Dictionary, residency: Dictionary = 
 		return false
 	var state := _build_region_state(spec, regions, plan)
 	if state.is_empty(): return false
+	_drop_lod_update()
 	var camera_position := _source.to_local(_camera.global_position) if is_instance_valid(_camera) else Vector3.ZERO
 	var plan_patches := _select_patch_plan(spec.bounds, Vector2(camera_position.x, camera_position.z), Vector2(state.minimum, state.maximum))
 	if plan_patches.is_empty() or not _prepare_patch_meshes(plan_patches): return false
@@ -2397,7 +2477,7 @@ func _bind_region(xy: Vector2i, data: StrataRegionData, level: int) -> bool:
 		(_far_free if far else _near_free).erase(slot)
 		slots[xy] = slot
 	_regions[xy] = data
-	_write_region_table(xy)
+	_write_region_table(xy, false)  # _region_changed() marks the cached pages
 	_region_changed(xy, was_active)
 	_update_residency_stats()
 	return true
@@ -2465,7 +2545,7 @@ func _near_flag() -> int:
 ## Writes the table texel from the bookkeeping: R/G slot low/high byte, B level (0 near, the
 ## far level far, 255 none), A flag (1 near, 2 far, 0 none). An unbound region of the fixed
 ## Phase A layout keeps its layer in R/G.
-func _write_region_table(xy: Vector2i) -> void:
+func _write_region_table(xy: Vector2i, invalidate := true) -> void:
 	var color := Color8(0, 0, 255, 0)
 	if _far_layers.has(xy) and _regions.has(xy):
 		var slot := int(_far_layers[xy])
@@ -2475,7 +2555,7 @@ func _write_region_table(xy: Vector2i) -> void:
 		color = Color8(slot & 255, slot >> 8, 0, _near_flag()) if _regions.has(xy) else Color8(slot & 255, slot >> 8, 255, 0)
 	_region_table_image.set_pixelv(xy, color)
 	_region_table_texture.update(_region_table_image)
-	if not _region_spec.is_empty():
+	if invalidate and not _region_spec.is_empty():
 		_invalidate_surface_cache(StrataRegions.region_bounds(_region_spec, xy).grow(4.0 * float(_region_spec.get("spacing", 1.0))))
 
 ## Height extrema of the resident regions (the global range that drives refinement culling).
