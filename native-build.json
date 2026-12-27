@@ -1,21 +1,21 @@
 {
   "format_version": 1,
-  "source_fingerprint": "06572a0bc5326254a06c3882c67373327c441492c2e565a1df5abf30e4ff650c",
+  "source_fingerprint": "ec0a16fcdcdc8794568cf6d0a2bdedb339c62a5e4b638e595bf46814352ae0d2",
   "artifacts": {
     "bin/copia.windows.template_debug.x86_64.dll": {
-      "sha256": "871feffd9efb25eb2926e69c2d9d4cb7a3caaa9a4f297f75cfcbf84de5fa5c4e",
+      "sha256": "e2cfc0ac4fac4dcdbe8b5dd74f9a2190af93cfa790d4767eb90476a6362e4ad8",
       "build_context": "platform=windows,target=template_debug,arch=x86_64,profile=host,compiler=MSVC,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/copia.windows.template_release.x86_64.dll": {
-      "sha256": "f8a3ad2d87c7435371de967a71f022243afdab7cb38d7b58f055ae905012789e",
+      "sha256": "ed709fd60f3b3e8d8a60aed58c89c62389820e12eeb077e0d825a27a25b8029d",
       "build_context": "platform=windows,target=template_release,arch=x86_64,profile=host,compiler=MSVC,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/libcopia.linux.template_debug.x86_64.so": {
-      "sha256": "ebcccf16180f7107a6807febc7b93a78c2d3a12c998f39b910b2adca0d2adc80",
+      "sha256": "814a48336a9ac44a3dfbb55b9811e65680350fa0b861fd06b7b06edcae6ea613",
       "build_context": "platform=linux,target=template_debug,arch=x86_64,profile=linux-compat,compiler=g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2);image=8761c0420e030f5b16c8af0de580f108d367260f3e5e143ba56389fe9bd84363,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     },
     "bin/libcopia.linux.template_release.x86_64.so": {
-      "sha256": "d34e125808e1873bda042a95df178cf051b45073d72a9b35e46d0bae02c7a602",
+      "sha256": "49a571ca5a4cf1ea33aa1c5aba11064d0b6a8e2a26988ec7d65c5b661d4340b9",
       "build_context": "platform=linux,target=template_release,arch=x86_64,profile=linux-compat,compiler=g++ (GCC) 13.3.1 20240611 (Red Hat 13.3.1-2);image=8761c0420e030f5b16c8af0de580f108d367260f3e5e143ba56389fe9bd84363,godot_cpp=507ed9d840c01a3c5b2a39af8bb4000bfac30bf5"
     }
   }

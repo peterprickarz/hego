@@ -42,12 +42,16 @@ signal build_finished(report: Dictionary)
 
 const ObjectScript := preload("res://addons/copia/copia_object.gd")
 const RenderScript := preload("res://addons/copia/copia_render_settings.gd")
+const PhysicsScript := preload("res://addons/copia/copia_physics_settings.gd")
+const MeshShapesScript := preload("res://addons/copia/copia_mesh_shapes.gd")
 const SourceScript := preload("res://addons/copia/copia_source_3d.gd")
 const DebugScript := preload("res://addons/copia/copia_debug.gd")
 const EXTENSION := "res://addons/copia/bin/copia.gdextension"
 ## Seconds between the last build input change of an object and the rebuild it causes.
 const REBUILD_DELAY := 0.5
 const CELL_EXTENSION := ".copiacell"
+## The file of [method save_mesh_shapes] in [member data_directory].
+const MESH_SHAPES_FILE := "mesh_shapes.res"
 ## Step budget of [method load_now], in microseconds: effectively unlimited.
 const LOAD_NOW_BUDGET_USEC := 100000000
 ## Section kinds by the streamer's kind index.
@@ -60,10 +64,12 @@ class _Loader extends RefCounted:
 	var mutex := Mutex.new()
 	var results: Array = []
 
-	func read_section(file: String, object_path: String, section: String, token: int) -> void:
-		var data: Dictionary = ClassDB.class_call_static("CopiaCells", "read_section", file, object_path, section)
+	# Several sections of one file: it is opened and its directory read once for all of them.
+	func read_sections(file: String, object_paths: PackedStringArray, sections: PackedStringArray, tokens: PackedInt64Array) -> void:
+		var read: Array = ClassDB.class_call_static("CopiaCells", "read_sections", file, object_paths, sections)
 		mutex.lock()
-		results.append([token, data])
+		for i in read.size():
+			results.append([tokens[i], read[i]])
 		mutex.unlock()
 
 	func read_directory(file: String, token: int) -> void:
@@ -154,7 +160,8 @@ var _instance_groups := InstanceGroups.new()
 		use_default_source = value
 		_update_needed = true
 ## Main-thread time in microseconds given to creating and freeing server objects per frame.
-## Colliders take up to half of it first; the drawer gets the rest. The renderer adds work of its
+## Colliders take up to half of it first; the drawer gets the rest. Turning what the workers have
+## read into groups has the same time again, before that. The renderer adds work of its
 ## own in the frame after creation (about five times the step on the reference machine; see the
 ## design page, "Budget"), so pass about a sixth of the frame time you are willing to lose.
 @export_range(1, 100000, 1, "or_greater", "suffix:usec") var frame_budget_usec := 500
@@ -230,6 +237,9 @@ var _tasks: Array[int] = []
 var _token := 0
 var _requests := {}  # token -> _Record (sections)
 var _dir_requests := {}  # token -> [is_far, cell]
+var _section_reads := {}  # file -> [object paths, sections, tokens]: requested, not yet handed to a worker
+var _results: Array = []  # read by the workers, not yet handled: [token, data], oldest first
+var _blocking := false  # inside load_now() or load_sources_now(): the reads run at high priority
 var _cells_known := {}  # Vector2i -> true
 var _far_known := {}
 var _cell_dirs := {}  # Vector2i -> read_directory result
@@ -248,6 +258,9 @@ var _objects := {}  # path -> info Dictionary, or null when the path does not re
 var _set_paths := {}  # path -> true, the object paths of the set files (sets index)
 var _set_paths_loaded := false
 var _dir_paths := {}  # path -> true, seen in a cached directory
+var _mesh_shapes: MeshShapesScript  # the saved convex hulls; null without a file
+var _mesh_shapes_loaded := false
+var _mesh_shapes_unsaved := false  # writing the file failed: _mesh_shapes is newer than it
 var _ranges_dirty := true
 var _max_draw_range := INF
 var _max_collider_range := INF
@@ -272,6 +285,7 @@ var _last_position := Vector3.ZERO
 var _has_position := false
 var _timer := 0.0
 var _build_thread: Thread
+var _build_forced := false  # the force argument of the build on it
 var _rebuild_timer := -1.0
 var _last_build := {}
 var _default_render := RenderScript.new()
@@ -342,7 +356,7 @@ func _process(delta: float) -> void:
 		_poll_build(delta)  # a background build finishes outside the world too
 		return
 	_collect_tasks()
-	_drain_results()
+	_drain_results(maxi(frame_budget_usec, 1))
 	_check_replacements()
 	_poll_build(delta)
 	DebugScript.sync_hidden()
@@ -589,8 +603,9 @@ func clear_suppressions() -> void:
 
 
 ## Builds [param cells] ([Vector2i] cells or [method stale_cells] entries); empty builds every
-## stale cell. [param force] rebuilds cells whose inputs did not change. Loaded cells that change
-## are refreshed. Returns the result of [code]CopiaBuild.build_cells[/code].
+## stale cell. [param force] rebuilds cells whose inputs did not change, and computes every saved
+## convex hull again ([method save_mesh_shapes]). Loaded cells that change are refreshed. Returns
+## the result of [code]CopiaBuild.build_cells[/code].
 func build(cells := [], force := false) -> Dictionary:
 	_quiesce()
 	if cells.is_empty():
@@ -658,6 +673,51 @@ func is_building() -> bool:
 	return _build_thread != null
 
 
+## Writes the convex hulls the store's objects need (physics settings of kind
+## [constant CopiaPhysicsSettings.Kind.MESH_CONVEX]) to [code]mesh_shapes.res[/code] in
+## [member data_directory], so that loading a collider does not compute them. Builds no cell and
+## needs no world, so a tool can call it on existing data. Every build that had a cell to build
+## calls it; call it after a change that makes no cell stale, such as a mesh with the same bounds.
+## Hulls whose mesh did not change (same bounds, vertex and index counts) are kept, others
+## computed on the calling thread; [param force] computes all of them. The file is written only
+## when its content changes, and deleted when no hull is needed. A mesh without a hull in the
+## file, or changed since, is computed when it is first needed, as without the file.
+## Returns [code]{ok, error, hulls, computed, written, usec}[/code].
+func save_mesh_shapes(force := false) -> Dictionary:
+	var started := Time.get_ticks_usec()
+	var report := {"ok": false, "error": "", "hulls": 0, "computed": 0, "written": false, "usec": 0}
+	if data_directory.is_empty():
+		report.error = "no data directory"
+		return report
+	if not _mesh_shapes_loaded:
+		_load_mesh_shapes()
+	var shapes := MeshShapesScript.new()
+	for path in object_paths():
+		var info = _info(path)
+		if info == null or not info.has_physics or info.object.physics.kind != PhysicsScript.Kind.MESH_CONVEX:
+			continue
+		if shapes.add_hull(info.object.mesh, info.object.physics.simplify_hull, null if force else _mesh_shapes):
+			report.computed += 1
+	report.hulls = shapes.hull_count()
+	var file := data_directory.path_join(MESH_SHAPES_FILE)
+	var on_disk := FileAccess.file_exists(file)
+	var error := OK
+	if shapes.hulls.is_empty():
+		if on_disk:
+			error = DirAccess.remove_absolute(file)
+			report.written = error == OK
+	elif not on_disk or _mesh_shapes_unsaved or _mesh_shapes == null or shapes.hulls != _mesh_shapes.hulls:
+		error = ResourceSaver.save(shapes, file)
+		report.written = error == OK
+	_mesh_shapes = shapes
+	_mesh_shapes_unsaved = error != OK
+	report.ok = error == OK
+	if error != OK:
+		report.error = "%s: %s" % [file, error_string(error)]
+	report.usec = Time.get_ticks_usec() - started
+	return report
+
+
 ## The cells whose built files differ from their inputs: [code]CopiaBuild.stale_cells[/code] with
 ## the descriptors of every known object.
 func stale_cells() -> Array:
@@ -721,6 +781,17 @@ func read_points(rect: Rect2, sets := PackedStringArray(), exclude := PackedStri
 ## (the design page's "Point attributes"). [param rect] empty = every cell.
 func cell_points(rect := Rect2(), sets := PackedStringArray(), exclude := PackedStringArray()) -> Dictionary:
 	return _native_static("CopiaSets", "cell_points", [data_directory, cell_size, rect, PackedStringArray(sets), PackedStringArray(exclude)])
+
+
+## Paths of every object the store's points name, sorted. The store loads them on the main thread
+## when it first needs them; a game can load them in the background before that, for example
+## while the rest of a level enters the tree.
+func object_paths() -> PackedStringArray:
+	if not _scanned:
+		for entry in _list_built():
+			for path in entry.objects:
+				_dir_paths[path] = true
+	return PackedStringArray(_all_object_paths())
 
 
 ## The descriptor of every known object path that resolves: the object paths of the set files and
@@ -825,6 +896,7 @@ func _load_blocking(update: Callable, timeout_sec: float) -> Dictionary:
 	if not result.error.is_empty():
 		return result
 	_quiesce()
+	_blocking = true
 	var deadline := started + int(timeout_sec * 1000000.0)
 	update.call()
 	_timer = 0.0
@@ -849,6 +921,7 @@ func _load_blocking(update: Callable, timeout_sec: float) -> Dictionary:
 			WorkerThreadPool.wait_for_task_completion(_tasks.pop_back())
 		else:
 			OS.delay_usec(200)
+	_blocking = false
 	_update_shadows()
 	_update_settled()
 	result.ok = not result.timed_out
@@ -1159,6 +1232,8 @@ func _stop() -> void:
 	_unload_all()
 	_wait_tasks()
 	_loader.take()
+	_results.clear()
+	_section_reads.clear()
 	_requests.clear()
 	_dir_requests.clear()
 	_cell_dir_pending.clear()
@@ -1243,6 +1318,8 @@ func _reset_data() -> void:
 	_dir_paths.clear()
 	_set_paths.clear()
 	_set_paths_loaded = false
+	_mesh_shapes = null
+	_mesh_shapes_loaded = false
 	_scanned = false
 	_ranges_dirty = true
 	if _streamer != null:
@@ -1267,8 +1344,19 @@ func _scan() -> void:
 			if not _dir_paths.has(path):
 				_dir_paths[path] = true
 	_load_object_paths()
+	_load_mesh_shapes()
 	_scanned = true
 	_ranges_dirty = true
+
+
+func _load_mesh_shapes() -> void:
+	_mesh_shapes = null
+	_mesh_shapes_loaded = true
+	_mesh_shapes_unsaved = false
+	var file := data_directory.path_join(MESH_SHAPES_FILE)
+	if not data_directory.is_empty() and ResourceLoader.exists(file):
+		# Past the cache: another node or a tool may have written the file since.
+		_mesh_shapes = ResourceLoader.load(file, "", ResourceLoader.CACHE_MODE_IGNORE) as MeshShapesScript
 
 
 # Every built and far cell with its object summary (CopiaCells.list_cells).
@@ -1389,7 +1477,7 @@ func _collider_reach(info: Dictionary) -> float:
 # alive by the info.
 func _shapes(info: Dictionary) -> Array:
 	if info.shapes == null:
-		var refs: Array = info.object.physics.resolve_shapes(info.object.mesh) if info.has_physics else []
+		var refs: Array = info.object.physics.resolve_shapes(info.object.mesh, _mesh_shapes) if info.has_physics else []
 		var shapes := []
 		for entry in refs:
 			shapes.append({"shape": entry.shape.get_rid(), "transform": entry.transform})
@@ -1568,6 +1656,7 @@ func _settle_reads() -> void:
 func _build_now(cells: Array, force: bool) -> Dictionary:
 	var result: Dictionary = _native_static("CopiaBuild", "build_cells", [data_directory, cell_size, cells, _descriptors(), force])
 	_apply_build_result(result)
+	_save_built_mesh_shapes(result, force)
 	return result
 
 
@@ -1600,6 +1689,7 @@ func _start_background_build(cells := [], force := false) -> void:
 	# Readers finish before the build writes; new reads wait until it is done.
 	_settle_reads()
 	_build_thread = Thread.new()
+	_build_forced = force
 	_build_thread.start(_build_job.bind(data_directory, cell_size, _descriptors(), cells.duplicate(), force))
 	build_started.emit()
 
@@ -1631,7 +1721,21 @@ func _finish_build(result: Dictionary) -> void:
 	if not result.get("ok", false):
 		push_warning("CopiaStore3D: background build failed: %s" % result.get("error"))
 	_apply_build_result(result)
+	_save_built_mesh_shapes(result, _build_forced)
 	build_finished.emit(result)
+
+
+# After a successful build that had a cell to build. The check for stale cells when a scene opens
+# usually has none, and then leaves the file alone. The build result does not depend on this.
+func _save_built_mesh_shapes(result: Dictionary, force: bool) -> void:
+	if not result.get("ok", false):
+		return
+	for list_name in ["written", "unchanged", "deleted"]:
+		if not result.get(list_name, PackedStringArray()).is_empty():
+			var saved := save_mesh_shapes(force)
+			if not saved.ok:
+				push_warning("CopiaStore3D: the convex hulls were not saved: %s" % saved.error)
+			return
 
 
 # Refreshes the files a build wrote or deleted: known cells, cached directories, loaded groups.
@@ -1762,7 +1866,7 @@ func _read_directory(is_far: bool, cell: Vector2i) -> void:
 	(_far_dir_pending if is_far else _cell_dir_pending)[cell] = _token
 	if _streamer != null:
 		_streamer.set_directory_pending(is_far, cell, true)
-	_tasks.append(WorkerThreadPool.add_task(_loader.read_directory.bind(_cell_file(is_far, cell), _token), false, "Copia directory"))
+	_tasks.append(WorkerThreadPool.add_task(_loader.read_directory.bind(_cell_file(is_far, cell), _token), _blocking, "Copia directory"))
 
 
 func _request_section(record: _Record, revision: int) -> void:
@@ -1775,7 +1879,18 @@ func _request_section(record: _Record, revision: int) -> void:
 	_sync_stale(record)
 	var is_far := record.kind == "impostor"
 	var section := "collider" if record.kind == "collider" else "draw"
-	_tasks.append(WorkerThreadPool.add_task(_loader.read_section.bind(_cell_file(is_far, record.cell), record.path, section, _token), false, "Copia section"))
+	var read: Array = _section_reads.get_or_add(_cell_file(is_far, record.cell), [PackedStringArray(), PackedStringArray(), PackedInt64Array()])
+	read[0].append(record.path)
+	read[1].append(section)
+	read[2].append(_token)
+
+
+# Hands the sections requested since the last call to the workers, one task per file.
+func _start_section_reads() -> void:
+	for file in _section_reads:
+		var read: Array = _section_reads[file]
+		_tasks.append(WorkerThreadPool.add_task(_loader.read_sections.bind(file, read[0], read[1], read[2]), _blocking, "Copia sections"))
+	_section_reads.clear()
 
 
 # The streamer's records pass: freed records are unloaded, changed ones get their new quality.
@@ -1825,6 +1940,7 @@ func _apply_requests(changes: Dictionary) -> void:
 		if record.token != 0 or record.revision == revision:
 			continue
 		_request_section(record, revision)
+	_start_section_reads()
 
 
 # The directory revision of a record's cell (far cell for an impostor).
@@ -1882,8 +1998,15 @@ func _cancel_directory_reads() -> void:
 		_streamer.clear_pending()
 
 
-func _drain_results() -> void:
-	for item in _loader.take():
+# Handles what the workers have read, oldest first: everything, or in a regular frame as much as
+# fits into [param budget_usec] (at least one result); the rest waits for the next call.
+func _drain_results(budget_usec := LOAD_NOW_BUDGET_USEC) -> void:
+	_results.append_array(_loader.take())
+	var deadline := Time.get_ticks_usec() + budget_usec
+	var handled := 0
+	while handled < _results.size() and (handled == 0 or Time.get_ticks_usec() < deadline):
+		var item: Array = _results[handled]
+		handled += 1
 		var token: int = item[0]
 		var data: Dictionary = item[1]
 		if _dir_requests.has(token):
@@ -1896,6 +2019,8 @@ func _drain_results() -> void:
 			record.token = 0
 			_on_section(record, data)
 			_sync_stale(record)  # read from an older directory: requested again by the next update
+	_results = _results.slice(handled) if handled < _results.size() else []
+	_start_section_reads()
 
 
 func _on_directory(is_far: bool, cell: Vector2i, directory: Dictionary) -> void:
