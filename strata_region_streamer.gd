@@ -41,6 +41,10 @@ extends Node
 @export var far_level := 2
 ## New threaded loads started per update.
 @export var loads_per_frame := 2
+## Loaded regions handed to the renderer per update; each uploads its maps, which takes a few
+## milliseconds for large regions. At the start and after a jump of the camera by more than a
+## region every loaded region goes at once.
+@export var binds_per_frame := 1
 ## A bound region is kept until it is this factor beyond its tier radius.
 @export var hysteresis := 1.25
 ## Camera movement in metres that triggers a new update while no load or bind is outstanding.
@@ -68,6 +72,12 @@ var _source: Node3D
 var _started := false
 var _bound: Dictionary = {}
 var _last_point := Vector2(INF, INF)
+# Where the regions below were chosen, their level and their order (nearest first).
+var _planned_point := Vector2(INF, INF)
+var _planned_settings := []
+var _desired := {}
+var _ordered: Array = []
+var _catching_up := true
 var _busy := false
 var _loads := 0
 var _evictions := 0
@@ -98,6 +108,7 @@ func stop() -> void:
 	_bound = {}
 	_started = false
 	_last_point = Vector2(INF, INF)
+	_planned_point = Vector2(INF, INF)
 
 func is_started() -> bool:
 	return _started
@@ -232,9 +243,53 @@ func _far_available() -> bool:
 func update(point: Vector2) -> void:
 	if not _started: return
 	_last_point = point
-	data.poll_regions()
+	var arrived := data.poll_regions()
+	# While regions load this runs every frame; the choice only changes with the distance covered
+	# and with the settings.
+	var extent := StrataRegions.extent(data.get_spec())
+	var settings := [data.get_instance_id(), near_radius, far_radius, near_slots, far_slots, far_level, hysteresis]
+	if not _planned_point.is_finite() or settings != _planned_settings or point.distance_to(_planned_point) >= minf(extent * 0.0625, camera_step if camera_step > 0.0 else INF):
+		_planned_settings = settings
+		_choose(point, extent)
+	# A load the camera has left behind meanwhile.
+	for xy in arrived:
+		if not _desired.has(xy) and data.evict_region(xy): _evictions += 1
+	_busy = false
+	var waiting := false
+	var requests := 0
+	var binds := 0
+	# Pass 0 demotes near regions to far (freeing near slots), pass 1 does everything else.
+	for pass_index in range(2):
+		for entry in _ordered:
+			var xy: Vector2i = entry[1]
+			var level: int = _desired[xy]
+			var current: int = _bound.get(xy, -1)
+			if current == level: continue
+			if pass_index == 0 and not (current == 0 and level > 0): continue
+			if pass_index == 1 and current == 0 and level > 0: continue
+			# A cached region binds when it holds the level: lod data serves the far tier, a full
+			# region (kept from the near tier or loaded) serves both. A promotion to near with
+			# only lod data cached requests the full file and keeps the far binding meanwhile.
+			if data.has_cached_region(xy, level):
+				if (binds < binds_per_frame or _catching_up) and renderer.free_slots(level) > 0 and renderer.set_region_level(xy, data.get_region(xy, level), level):
+					_bound[xy] = level
+					binds += 1
+				else:
+					_busy = true
+					waiting = true
+			else:
+				_busy = true
+				if not data.is_region_missing(xy): waiting = true
+				if requests < loads_per_frame and data.pending_count() < loads_per_frame * IN_FLIGHT_FACTOR and not data.is_region_missing(xy) and data.request_region(xy, level):
+					requests += 1
+					_loads += 1
+	if not waiting: _catching_up = false
+
+## Chooses the regions of both tiers for a camera at [param point] and lets go of the others.
+func _choose(point: Vector2, extent: float) -> void:
+	if not _planned_point.is_finite() or point.distance_to(_planned_point) > extent: _catching_up = true
+	_planned_point = point
 	var spec := data.get_spec()
-	var extent := StrataRegions.extent(spec)
 	var radius_near := near_radius if near_radius > 0.0 else 2.5 * extent
 	var radius_far := far_radius if far_radius > 0.0 else 8.0 * extent
 	var far_on := _far_available()
@@ -277,30 +332,8 @@ func update(point: Vector2) -> void:
 	for xy: Vector2i in data.cached_region_keys():
 		if not desired.has(xy):
 			if data.evict_region(xy): _evictions += 1
-	_busy = false
-	var requests := 0
-	# Pass 0 demotes near regions to far (freeing near slots), pass 1 does everything else.
-	for pass_index in range(2):
-		for entry in ordered:
-			var xy: Vector2i = entry[1]
-			var level: int = desired[xy]
-			var current: int = _bound.get(xy, -1)
-			if current == level: continue
-			if pass_index == 0 and not (current == 0 and level > 0): continue
-			if pass_index == 1 and current == 0 and level > 0: continue
-			# A cached region binds when it holds the level: lod data serves the far tier, a full
-			# region (kept from the near tier or loaded) serves both. A promotion to near with
-			# only lod data cached requests the full file and keeps the far binding meanwhile.
-			if data.has_cached_region(xy, level):
-				if renderer.free_slots(level) > 0 and renderer.set_region_level(xy, data.get_region(xy, level), level):
-					_bound[xy] = level
-				else:
-					_busy = true
-			else:
-				_busy = true
-				if requests < loads_per_frame and data.pending_count() < loads_per_frame * IN_FLIGHT_FACTOR and not data.is_region_missing(xy) and data.request_region(xy, level):
-					requests += 1
-					_loads += 1
+	_desired = desired
+	_ordered = ordered
 
 static func _by_distance(a: Array, b: Array) -> bool:
 	return a[0] < b[0]

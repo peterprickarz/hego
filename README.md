@@ -1,6 +1,6 @@
 # Strata addon package
 
-This standalone package is built from source commit e5e2229e0c83be30b19743fc6019605c20f5b8d7. It depends on Godot
+This standalone package is built from source commit 54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2. It depends on Godot
 and godot-cpp, but does not require HEGo or Houdini. See `PACKAGE.json` for
 the package dependency declaration and `native-build.json` for binary receipts.
 
@@ -135,8 +135,8 @@ whose roads are 209 writer meshes, not in this repository's demo):
   frame).
 - A writer change over a 40 m square redrew the 24 pages on screen there.
 - Memory: writer viewports take about 1 MB each for 128-cell pages, at most `max_viewports`
-  (16) per pass; they are created on demand and freed after `idle_release_seconds` (5) unused,
-  one kept.
+  (16) per pass; they are created on demand and freed after `idle_release_seconds` (5 in
+  the editor, 300 in a game) unused, one kept.
 
 ## Surface cache layout
 

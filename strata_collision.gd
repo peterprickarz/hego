@@ -52,8 +52,9 @@ enum ChunkKind { HEIGHTMAP, CONCAVE, EMPTY }
 		_signature = {}
 ## Optional gameplay focus (player, vehicle); not the camera. It behaves as one more entry
 ## of [member track_targets]. A target's chunk change triggers one re-plan: the chunks
-## within `track_radius` of the target become the resident set (replacing it), built
-## synchronously on that physics tick; standing still costs one lookup per tick. When the
+## within `track_radius` of the target become the resident set (replacing it): the target's
+## own chunk and those within `track_immediate` synchronously on that physics tick, the others
+## one per tick, nearest first. Standing still costs one lookup per tick. When the
 ## radius needs more than `max_resident_chunks`, the chunks farthest from the target are
 ## left out (and the farthest resident ones released); the chunk under the target is
 ## always resident.
@@ -90,6 +91,10 @@ enum ChunkKind { HEIGHTMAP, CONCAVE, EMPTY }
 		if not is_finite(value) or value < 0: return
 		track_radius = value
 		_signature = {}
+## A re-plan builds the chunks within this distance (m) of a target at once and the rest of
+## `track_radius` one per physics tick, which spreads the cost of crossing into a new chunk. A
+## target that covers this distance before the rest is built needs a larger value.
+@export_range(0.0, 256.0, 1.0, "or_greater") var track_immediate := 24.0
 ## Seconds of travel to plan ahead: a target's planning point is its position plus its
 ## velocity times this. The velocity is `velocity` of a CharacterBody3D, `linear_velocity` of a
 ## RigidBody3D, otherwise the position change between ticks over real time. The target's
@@ -114,6 +119,8 @@ var _chunks: Dictionary = {}
 var _suppress_clear := false
 ## Per tracked node (instance id): Vector4i(chunk, planning chunk) of the last successful re-plan.
 var _signature: Dictionary = {}
+## Chunks of the last re-plan still to be built, farthest first.
+var _deferred: Array[Vector2i] = []
 var _group_nodes: Array[Node3D] = []
 var _group_count := -1
 var _group_ticks := 0
@@ -291,8 +298,11 @@ func tick() -> void:
 		signature[node.get_instance_id()] = Vector4i(chunk.x, chunk.y, ahead.x, ahead.y)
 		# A target off the terrain is tracked at the nearest terrain point.
 		var focus := Vector2(clampf(planning.x, data.bounds.position.x, data.bounds.end.x), clampf(planning.y, data.bounds.position.y, data.bounds.end.y))
-		plans.append({"chunk": chunk, "focus": focus})
-	if plans.is_empty() or _same_signature(signature):
+		plans.append({"chunk": chunk, "focus": focus, "at": local.clamp(data.bounds.position, data.bounds.end)})
+	if plans.is_empty():
+		return
+	if _same_signature(signature):
+		_build_deferred()
 		return
 	var own: Dictionary = {}
 	var wanted_set: Dictionary = {}
@@ -319,13 +329,54 @@ func tick() -> void:
 			distances[key] = nearest
 		wanted.sort_custom(func(a: Vector2i, b: Vector2i) -> bool: return distances[a] < distances[b])
 		wanted.resize(budget)
-	var result := _prepare_keys(wanted, false, budget)
+	# Chunks away from every target wait for the next ticks; those already resident stay.
+	var now: Array[Vector2i] = []
+	var later: Dictionary = {}
+	for key in wanted:
+		if _chunks.has(key) or own.has(key):
+			now.append(key)
+			continue
+		var nearest := INF
+		for plan in plans:
+			nearest = minf(nearest, minf(_chunk_gap(key, plan.focus), _chunk_gap(key, plan.at)))
+		if nearest <= track_immediate: now.append(key)
+		else: later[key] = nearest
+	var result := _prepare_keys(now, false, budget)
 	if result.ok:
+		_deferred.assign(later.keys())
+		_deferred.sort_custom(func(a: Vector2i, b: Vector2i) -> bool: return later[a] > later[b])
 		_signature = signature
-		_track_warned = false
-	elif not _track_warned:
-		_track_warned = true
-		push_warning("Terrain collision tracking: " + result.message)
+		if _deferred.is_empty(): _track_warned = false
+		# Targets that change chunks on every tick must not hold up the others.
+		if int(result.built) == 0: _build_deferred()
+	else:
+		_warn_tracking(result.message)
+
+## Builds the nearest chunk the last re-plan left for later. One that cannot be built is tried
+## again after the others.
+func _build_deferred() -> void:
+	while not _deferred.is_empty():
+		var key: Vector2i = _deferred.pop_back()
+		if _chunks.has(key) or not get_chunk_cells(key).has_area(): continue
+		var result := _prepare_keys([key], true)
+		if not result.ok:
+			_deferred.push_front(key)
+			_warn_tracking(result.message)
+		elif _deferred.is_empty():
+			_track_warned = false
+		return
+
+func _warn_tracking(message: String) -> void:
+	if _track_warned: return
+	_track_warned = true
+	push_warning("Terrain collision tracking: " + message)
+
+## Distance (m) from a terrain-local XZ point to the nearest edge of a chunk; 0 inside it.
+func _chunk_gap(key: Vector2i, point: Vector2) -> float:
+	var cells := get_chunk_cells(key)
+	var from := data.lattice_to_local(Vector2(cells.position))
+	var to := data.lattice_to_local(Vector2(cells.end))
+	return point.distance_to(point.clamp(from, to))
 
 func _same_signature(signature: Dictionary) -> bool:
 	if signature.size() != _signature.size():
@@ -414,11 +465,16 @@ func _prepare_keys(wanted: Array[Vector2i], keep_existing: bool, budget := -1) -
 	var keys: Dictionary = {}
 	for key in wanted:
 		keys[key] = true
+	var needed := 0
 	if keep_existing:
 		for key in _chunks:
 			keys[key] = true
-	if keys.size() > budget:
-		return _reject("Region needs %d chunks, above max_resident_chunks %d" % [keys.size(), budget])
+		# Chunks tracking has yet to build keep their place in the budget.
+		for key in _deferred:
+			if not keys.has(key): needed += 1
+	needed += keys.size()
+	if needed > budget:
+		return _reject("Region needs %d chunks, above max_resident_chunks %d" % [needed, budget])
 	var started := Time.get_ticks_usec()
 	var built: Dictionary = {}
 	for key in keys:
@@ -429,6 +485,7 @@ func _prepare_keys(wanted: Array[Vector2i], keep_existing: bool, budget := -1) -
 					if entry.body != null: entry.body.free()
 				return _reject("Collision chunk %s could not be built" % key)
 			built[key] = chunk
+	if not keep_existing: _deferred.clear()
 	_publish(keys, built)
 	_stats.last_build_ms = (Time.get_ticks_usec() - started) / 1000.0
 	_stats.last_prepare_ms = _stats.last_build_ms
@@ -485,6 +542,7 @@ func _set_data_silently(value: StrataRuntimeData) -> void:
 func release_region(local_rect: Rect2) -> void:
 	var changed := false
 	for key in chunks_in_local_rect(local_rect):
+		_deferred.erase(key)
 		if _chunks.has(key):
 			var chunk: Dictionary = _chunks[key]
 			if chunk.body != null: chunk.body.free()
@@ -499,6 +557,7 @@ func clear() -> void:
 		if chunk.body != null and is_instance_valid(chunk.body):
 			chunk.body.free()
 	_chunks.clear()
+	_deferred.clear()
 	_signature = {}
 	if had:
 		chunks_changed.emit()
@@ -654,7 +713,7 @@ func get_stats() -> Dictionary:
 	var stats := _stats.duplicate()
 	stats.resident = _chunks.size()
 	stats.resident_chunks = _chunks.size()
-	stats.pending = 0
+	stats.pending = _deferred.size()
 	stats.tracked = is_inside_tree() and not _collect_targets(false).is_empty()
 	stats.targets = _target_count
 	return stats

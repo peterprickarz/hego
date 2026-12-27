@@ -189,9 +189,11 @@ func update() -> void:
 	var wanted := _tiles_within(at, load_radius)
 	for tile: Vector2i in wanted:
 		var path := Baker.tile_path(layout(), tile)
-		if _resident.has(tile) or _pending.has(path) or _ready_images.any(func(entry: Array) -> bool: return entry[0] == tile):
+		if _resident.has(tile) or _absent.has(path) or _pending.has(path) or _ready_images.any(func(entry: Array) -> bool: return entry[0] == tile):
 			continue
 		if not ResourceLoader.exists(path):
+			# Asking the disk again for every tile without a map takes milliseconds. A bake can add tiles only in the editor.
+			if not Engine.is_editor_hint(): _absent[path] = true
 			continue
 		if ResourceLoader.load_threaded_request(path, "Image", false, ResourceLoader.CACHE_MODE_IGNORE) == OK:
 			_pending[path] = tile
@@ -258,6 +260,10 @@ func _upload(tile: Vector2i, image: Image) -> void:
 	_stats.last_upload_ms = (Time.get_ticks_usec() - started) / 1000.0
 	_stats.max_upload_ms = maxf(_stats.max_upload_ms, _stats.last_upload_ms)
 	_bind()
+
+
+## Paths of tiles without a baked map.
+var _absent := {}
 
 
 func _free_slot(camera: Variant) -> int:
@@ -381,6 +387,7 @@ func _camera_position() -> Variant:
 
 ## Drops [param tiles] from residency so they reload from disk (after a bake).
 func reload_tiles(tiles: Array) -> void:
+	_absent.clear()
 	for tile: Vector2i in tiles:
 		if _resident.has(tile):
 			_release(tile)

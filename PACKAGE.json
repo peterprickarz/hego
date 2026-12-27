@@ -2,7 +2,7 @@
   "format_version": 1,
   "package": "strata",
   "addon_path": "addons/strata",
-  "source_commit": "e5e2229e0c83be30b19743fc6019605c20f5b8d7",
+  "source_commit": "54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2",
   "requires": [],
   "build_requires": ["godot-cpp submodule"],
   "requires_hego": false,

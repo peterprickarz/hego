@@ -552,9 +552,15 @@ var _asked := {}
 ## the writers changed since, so the tile is drawn again). Such a page is evaluated once, with
 ## its writers; until then a lookup falls back to coarser pages, or keeps the page's old content.
 var _awaiting := {}
-## Slots that may be evicted this frame, the least recently requested last.
-var _evictable: Array[int] = []
+# Slots off the screen, the least recently requested first: (frame of the request + bias) << 20 | slot. See _next_evictable().
+var _evictable := PackedInt64Array()
+var _evictable_next := 0
 var _evictable_frame := -1
+const _EVICTABLE_BIAS := 1 << 20
+# pages_covering()'s results per page, for the layout they were made for.
+var _covering := {}
+var _covering_layout := []
+const _MAX_COVERING := 16384
 ## pressure_bias as effective_lod_bias() last applied it, and the frame until which it holds.
 var _pressure_step := 0.0
 var _pressure_hold := 0
@@ -719,6 +725,7 @@ func configure(bounds: Rect2, texels_per_metre: float, cells_per_page: int, slot
 			for x in range(_origin0.x >> m, (_last0.x >> m) + 1):
 				_pinned.append(Vector3i(x - (_origin0.x >> m), y - (_origin0.y >> m), m))
 	_drop_all()
+	_external = []  # keys of the old layout name other ground
 	_textures_dirty = true
 	_table_dirty = true
 	stats.levels = levels
@@ -878,21 +885,30 @@ func pages_covering(pages: Array[Vector3i], camera: Vector3, near_radius: float,
 	var seen := {}
 	var far := ceili(pressure_bias)
 	var eye := Vector2(camera.x, camera.z)
-	var lowest := mini(min_mip, top_mip)
+	var layout := [far, far_mip, min_mip, top_mip, _origin0, texel, page_size]
+	if layout != _covering_layout or _covering.size() > _MAX_COVERING:
+		_covering_layout = layout
+		_covering.clear()
 	for key: Vector3i in pages:
 		if key.z > top_mip: continue
-		var rect := page_rect(key)
-		var target := maxi(key.z, lowest)
-		# Beyond the radius nothing reads relief, and the base height needs no more cells than
-		# the terrain's height lattice has (far_mip).
-		if eye.clamp(rect.position, rect.end).distance_to(eye) > near_radius: target = maxi(key.z + far, far_mip)
-		target = clampi(target, maxi(key.z, lowest), top_mip)
-		var shift := target - key.z
-		var covering := Vector3i(((key.x + (_origin0.x >> key.z)) >> shift) - (_origin0.x >> target), ((key.y + (_origin0.y >> key.z)) >> shift) - (_origin0.y >> target), target)
+		# [rectangle, page within the radius, page beyond it]: beyond it nothing reads relief, and the base height needs no
+		# more cells than the terrain's height lattice has (far_mip).
+		var entry: Variant = _covering.get(key)
+		if entry == null:
+			entry = [page_rect(key), _covering_page(key, key.z), _covering_page(key, maxi(key.z + far, far_mip))]
+			_covering[key] = entry
+		var rect: Rect2 = entry[0]
+		var covering: Vector3i = entry[2] if eye.clamp(rect.position, rect.end).distance_to(eye) > near_radius else entry[1]
 		if seen.has(covering): continue
 		seen[covering] = true
 		result.append(covering)
 	return result
+
+
+func _covering_page(key: Vector3i, mip: int) -> Vector3i:
+	var target := clampi(mip, maxi(key.z, mini(min_mip, top_mip)), top_mip)
+	var shift := target - key.z
+	return Vector3i(((key.x + (_origin0.x >> key.z)) >> shift) - (_origin0.x >> target), ((key.y + (_origin0.y >> key.z)) >> shift) - (_origin0.y >> target), target)
 
 
 ## Sets the terrain-local base height range ([param minimum], [param maximum]) the height atlas
@@ -927,6 +943,10 @@ func _drop_all() -> void:
 	_slot_key.fill(null)
 	_slot_used.resize(pool_pages)
 	_slot_used.fill(-1000)
+	_evictable.clear()
+	_evictable_next = 0
+	_evictable_frame = -1
+	_covering.clear()
 	_slot_filled_msec.resize(pool_pages)
 	_slot_filled_msec.fill(0)
 	_refreshing.clear()
@@ -994,9 +1014,19 @@ func invalidate(rect := Rect2()) -> void:
 	if not rect.has_area():
 		for key: Vector3i in _resident: _dirty[key] = true
 		return
-	for key: Vector3i in _resident:
+	# The first and last page key per mip the rectangle reaches, so the loop over all resident pages only compares integers.
+	var limits := PackedInt32Array()
+	for z in 24:
+		var size := level_texel(z) * page_size
 		# The border and the corner heights read one cell beyond the page.
-		if page_rect(key).grow(level_texel(key.z) * (BORDER + 1)).intersects(rect): _dirty[key] = true
+		var reach := level_texel(z) * (BORDER + 1)
+		limits.append(floori((rect.position.x - reach) / size) - (_origin0.x >> z))
+		limits.append(ceili((rect.end.x + reach) / size) - 1 - (_origin0.x >> z))
+		limits.append(floori((rect.position.y - reach) / size) - (_origin0.y >> z))
+		limits.append(ceili((rect.end.y + reach) / size) - 1 - (_origin0.y >> z))
+	for key: Vector3i in _resident:
+		var i := key.z * 4
+		if key.x >= limits[i] and key.x <= limits[i + 1] and key.y >= limits[i + 2] and key.y <= limits[i + 3]: _dirty[key] = true
 
 
 ## Surface writers changed over terrain-local [param rect] (everywhere when empty): the pages
@@ -1128,16 +1158,10 @@ func _acquire_slot(key: Vector3i, updates: Array) -> int:
 	elif not _free.is_empty():
 		slot = _free.pop_back()
 	else:
-		if _evictable_frame != _frame:
-			_evictable_frame = _frame
-			_evictable.clear()
-			for candidate in pool_pages:
-				if _slot_used[candidate] <= _frame - _on_screen_frames: _evictable.append(candidate)
-			_evictable.sort_custom(func(a: int, b: int) -> bool: return _slot_used[a] > _slot_used[b])
-		if _evictable.is_empty():
+		slot = _next_evictable()
+		if slot < 0:
 			stats.thrash = int(stats.get("thrash", 0)) + 1
 			return -1
-		slot = _evictable.pop_back()
 		var old: Vector3i = _slot_key[slot]
 		_resident.erase(old)
 		_dirty.erase(old)
@@ -1149,6 +1173,28 @@ func _acquire_slot(key: Vector3i, updates: Array) -> int:
 		updates.append([key.z, Vector2i(key.x, key.y), float(slot + 1) / 65535.0])
 	_slot_used[slot] = _frame
 	return slot
+
+
+## The least recently requested slot that is not on screen, or -1. The list is sorted once and used up over the following
+## frames: a slot requested since then is passed over, and one that left the screen since then was requested later than all
+## in the list.
+func _next_evictable() -> int:
+	var limit := _frame - _on_screen_frames
+	for attempt in 2:
+		while _evictable_next < _evictable.size():
+			var packed := _evictable[_evictable_next]
+			_evictable_next += 1
+			var slot := packed & 0xFFFFF
+			if _slot_used[slot] == (packed >> 20) - _EVICTABLE_BIAS and _slot_used[slot] <= limit: return slot
+		if _evictable_frame == _frame: return -1
+		_evictable_frame = _frame
+		_evictable_next = 0
+		_evictable.clear()
+		for slot in pool_pages:
+			var used := _slot_used[slot]
+			if used <= limit: _evictable.append(((used + _EVICTABLE_BIAS) << 20) | slot)
+		_evictable.sort()
+	return -1
 
 
 func _work_item(key: Vector3i, slot: int) -> Array:
@@ -1209,9 +1255,14 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 		if _has_external:
 			wanted.append_array(_external)
 		for raw in feedback_keys:
-			var key := request_page(raw)
-			var side := maxi(_size0 >> key.z, 1)
-			if key.z >= min_mip and key.z <= top_mip and key.x < side and key.y < side: wanted.append(key)
+			# request_page(), written out: some hundred keys per frame.
+			var bits := raw & 0xFFFFFFFF
+			var mip := bits >> 28
+			if mip < min_mip or mip > top_mip: continue
+			var side := maxi(_size0 >> mip, 1)
+			var x := bits & 0x3FFF
+			var y := (bits >> 14) & 0x3FFF
+			if x < side and y < side: wanted.append(Vector3i(x, y, mip))
 	else:
 		for mip in range(min_mip, top_mip + 1): _append_square(wanted, mip, camera, ring_cells * level_texel(mip))
 	if content == Content.HEIGHTS and relief_mip >= 0 and relief_mip <= top_mip and relief_radius > 0.0:
@@ -1221,8 +1272,10 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 	feedback_keys = PackedInt32Array()
 	_on_screen_frames = _ON_SCREEN_FEEDBACK if feedback_active else _ON_SCREEN_SQUARES
 	var on_screen := 0
-	for slot in pool_pages:
-		if _slot_key[slot] != null and _slot_used[slot] > _frame - _on_screen_frames: on_screen += 1
+	# Slots requested within the last frames (a free slot counts as requested long ago).
+	var used := _slot_used.duplicate()
+	used.sort()
+	on_screen = used.size() - used.bsearch(_frame - _on_screen_frames, false)
 	for key: Vector3i in _asked:
 		if not _resident.has(key): on_screen += 1
 	var demand := float(on_screen) / float(maxi(pool_pages, 1))
@@ -1248,14 +1301,18 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 			_asked[key] = _frame
 	# Coarse pages first (a lookup falls back to them while finer ones are missing), then the
 	# most recently requested.
-	var missing: Array[Vector3i] = []
-	for key: Vector3i in _asked.keys():
-		if _frame - int(_asked[key]) > PENDING_FRAMES:
+	# The order is packed into integers, mip first, then the frame of the request, then the key's index.
+	var missing := PackedInt64Array()
+	var asked_keys := _asked.keys()
+	for i in asked_keys.size():
+		var key: Vector3i = asked_keys[i]
+		var asked := int(_asked[key])
+		if _frame - asked > PENDING_FRAMES:
 			_asked.erase(key)
 			_awaiting.erase(key)
 		else:
-			missing.append(key)
-	missing.sort_custom(func(a: Vector3i, b: Vector3i) -> bool: return a.z > b.z if a.z != b.z else int(_asked[a]) > int(_asked[b]))
+			missing.append(((15 - key.z) << 51) | ((0x7FFFFFFF - asked) << 20) | i)
+	missing.sort()
 	var work := []
 	var updates := []
 	var sets := {}
@@ -1300,7 +1357,8 @@ func update(material: ShaderMaterial, defines: String, camera: Vector3, writers:
 			if not sets.has(int(tile[3])): sets[int(tile[3])] = writers.call("set_texture", int(tile[3]))
 	var fills := 0
 	var scanned := 0
-	for key in missing:
+	for packed in missing:
+		var key: Vector3i = asked_keys[packed & 0xFFFFF]
 		if _awaiting.has(key) or not _asked.has(key): continue
 		scanned += 1
 		if scanned > _MAX_SCANNED: break
