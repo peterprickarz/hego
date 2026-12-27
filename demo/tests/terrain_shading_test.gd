@@ -107,8 +107,7 @@ func field(bounds:Rect2,plane:bool=false)->Dictionary:
 	return {"ok":true,"image":image,"bounds":bounds,"resolution":image.get_size(),"sample_step_x":Vector3(2,0,0),"min":minimum,"max":maximum}
 
 func expanded_shader()->String:
-	var code:=FileAccess.get_file_as_string("res://addons/strata/shaders/terrain_surface.gdshader")
-	for name in ["terrain_regions.gdshaderinc", "terrain_controls.gdshaderinc","terrain_texture_dispatch.gdshaderinc","terrain_normals.gdshaderinc","terrain_height_blend.gdshaderinc", "terrain_triplanar.gdshaderinc"]:code=code.replace('#include "'+name+'"',FileAccess.get_file_as_string("res://addons/strata/shaders/"+name))
+	var code:=StrataRenderer._plain_shader_code()
 	return code
 
 func test_spatial():

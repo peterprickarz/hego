@@ -11,7 +11,7 @@ const CELLS := 16
 const FAR_LEVEL := 1
 const COARSE_LEVEL := 2
 const BACKGROUND := Color(0.9, 0.2, 0.9)
-const TAIL_VALUES := "ALBEDO = vec3(float(ids[0]) / 31.0, base_height(terrain_position) / 16.0, terrain_macro.r);"
+const TAIL_VALUES := "{ ivec4 ids; vec4 shares; float discarded_share; terrain_blend(terrain_position, ids, shares, discarded_share); ALBEDO = vec3(float(ids[0]) / 31.0, base_height(terrain_position) / 16.0, terrain_macro.r); }"
 const TAIL_TIER := "{ vec2 unused_local; int unused_slot; int tier_code = terrain_region_entry(terrain_region_locate(terrain_position, unused_local), unused_slot); ALBEDO = vec3(float(tier_code) / 4.0, 0.0, 0.0); }"
 const TAIL_VERTEX := "ALBEDO = vec3(vertex_y / 16.0, base_height(terrain_position) / 16.0, 0.0);"
 const HOLES := [Vector2i(30, 30), Vector2i(40, 40), Vector2i(50, 50)] # near, far, coarse tier in the final layout
@@ -152,9 +152,7 @@ func residency(near_slots := 4, far_slots := 6) -> Dictionary:
 	return {"near_slots": near_slots, "far_slots": far_slots, "far_level": FAR_LEVEL, "coarse_level": COARSE_LEVEL, "coarse_maps": coarse}
 
 func override_shader(tail: String, capture_vertex := false) -> void:
-	var code := FileAccess.get_file_as_string("res://addons/strata/shaders/terrain_surface.gdshader")
-	for name in ["terrain_regions.gdshaderinc", "terrain_controls.gdshaderinc", "terrain_texture_dispatch.gdshaderinc", "terrain_normals.gdshaderinc", "terrain_height_blend.gdshaderinc", "terrain_triplanar.gdshaderinc"]:
-		code = code.replace('#include "' + name + '"', FileAccess.get_file_as_string("res://addons/strata/shaders/" + name))
+	var code := StrataRenderer._plain_shader_code()
 	code = code.replace("render_mode cull_back,", "render_mode unshaded, cull_back,")
 	if capture_vertex:
 		code = code.replace("varying vec2 terrain_position;", "varying vec2 terrain_position;\nvarying float vertex_y;")

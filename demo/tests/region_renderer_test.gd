@@ -8,7 +8,7 @@ extends SceneTree
 const BOUNDS := Rect2(-32, -32, 64, 64)
 const CELLS := 16
 const BACKGROUND := Color(0.9, 0.2, 0.9)
-const TAIL := "ALBEDO = vec3(float(ids[0]) / 31.0, base_height(terrain_position) / 16.0, terrain_macro.r);"
+const TAIL := "{ ivec4 ids; vec4 shares; float discarded_share; terrain_blend(terrain_position, ids, shares, discarded_share); ALBEDO = vec3(float(ids[0]) / 31.0, base_height(terrain_position) / 16.0, terrain_macro.r); }"
 var failures := 0
 var viewport: SubViewport
 var view: Camera3D
@@ -120,9 +120,7 @@ func build_regions() -> void:
 		for x in range(4): regions[Vector2i(x, y)] = make_region(Vector2i(x, y))
 
 func override_shader(tail := TAIL, creases := false) -> void:
-	var code := FileAccess.get_file_as_string("res://addons/strata/shaders/terrain_surface.gdshader")
-	for name in ["terrain_regions.gdshaderinc", "terrain_controls.gdshaderinc", "terrain_texture_dispatch.gdshaderinc", "terrain_normals.gdshaderinc", "terrain_height_blend.gdshaderinc", "terrain_triplanar.gdshaderinc"]:
-		code = code.replace('#include "' + name + '"', FileAccess.get_file_as_string("res://addons/strata/shaders/" + name))
+	var code := StrataRenderer._plain_shader_code()
 	code = code.replace("render_mode cull_back,", "render_mode unshaded, cull_back,")
 	var end := code.rfind("}")
 	var shader := Shader.new(); shader.code = ("#define HEGO_TERRAIN_CREASES\n" if creases else "") + code.substr(0, end) + tail + code.substr(end)
