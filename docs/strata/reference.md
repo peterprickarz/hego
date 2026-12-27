@@ -193,6 +193,7 @@ an update remain stale and appear in the update report; reconfigure them to reco
 | `enabled` | `StrataLayer` | whether the layer takes part in the stack |
 | `runtime_data` | `StrataTerrain3D` | the published bake |
 | `runtime_bake_stale` | `StrataTerrain3D` | the stack changed since the bake; also `is_runtime_bake_stale()` and the `runtime_bake_stale_changed(stale)` signal |
+| `playback_only` | `StrataTerrain3D` | set by a game from a script before the terrain is ready when it only plays the bake: the saved results of the layers aren't loaded, which saves loading time and memory; sampling the stack or baking needs `StrataStorage.load_layers()` first (not saved with the scene) |
 | **Bake runtime data** | `StrataTerrain3D` | inspector button, Runtime group: `bake_runtime()`, a `StrataBake.bake` with cell masks that accepts saved cooks and publishes the result |
 | **Add collision** / **Add navigation** / **Add runtime renderer** | `StrataTerrain3D` | inspector buttons, Runtime group: `add_collision()`, `add_navigation()`, `add_runtime_renderer()` add child nodes that follow the terrain's bake |
 | material channel values | composition | a material channel is coverage: values below 0 count as 0 (a channel painted as a generic signed channel can be mapped later), relative values above 1 are normalized against the other channels; non-finite values fail the bake |

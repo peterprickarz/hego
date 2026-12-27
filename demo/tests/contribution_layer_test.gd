@@ -43,8 +43,9 @@ func contribute(host: Node, layer: StrataLayer, fields: Array, inputs: Array = [
 	return StrataContributions.commit(ticket, [{"layer_id": layer.layer_id, "fields": fields, "explicit_empty": fields.is_empty()}])
 
 ## [param rivers_id] gives the contribution layer a saved identity (a reloaded scene keeps it).
-func make_terrain(parent: Node, size: float, storage: String = "", rivers_id: String = "") -> Dictionary:
+func make_terrain(parent: Node, size: float, storage: String = "", rivers_id: String = "", playback_only: bool = false) -> Dictionary:
 	var terrain := StrataTerrain3D.new()
+	terrain.playback_only = playback_only
 	terrain.base_bounds = Rect2(0, 0, size, size)
 	terrain.set_preview_enabled(false)
 	terrain.storage_directory = storage
@@ -540,7 +541,13 @@ func identity_storage(scene: Node3D) -> void:
 	var again := make_terrain(scene, 512.0, STORAGE, rivers_id)
 	var reloaded_twin := add_contribution_layer(again.terrain, "rivers"); reloaded_twin.layer_id = twin_id
 	var fresh := make_terrain(scene, 512.0, STORAGE)
+	var playing := make_terrain(scene, 512.0, STORAGE, rivers_id, true)
 	await process_frame
+	var played: StrataLayer = playing.rivers
+	check(played.contributions.is_empty() and played.procedural_fields.is_empty(), "a terrain that only plays its bake leaves the saved results in storage")
+	StrataStorage.load_layers(playing.terrain)
+	check(played.contributions.keys() == ["IdA"] and merged(played, "height", Rect2i(0, 0, 256, 256)) == reference, "an explicit load still fills its layers")
+	playing.terrain.free()
 	var reloaded: StrataLayer = again.rivers
 	StrataStorage.load_layers(again.terrain)
 	check(reloaded.contributions.keys() == ["IdA"] and merged(reloaded, "height", Rect2i(0, 0, 256, 256)) == reference, "a renamed layer reloads its own contributions")
