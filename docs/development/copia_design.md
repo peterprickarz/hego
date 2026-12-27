@@ -40,10 +40,14 @@ This page is the specification the implementation follows. Status: design, nothi
   cells/index.copiaindex
   cells/<cx>_<cz>.copiacell
   far/<fx>_<fz>.copiacell
+  mesh_shapes.res
 ```
 
-A file is written under a temporary name (`<name>.tmp`) in the same directory and renamed over
-the old one. A set file with no points is deleted, and so is a set directory left without files;
+`mesh_shapes.res` is written by the `CopiaStore3D` node, not by the native build: the
+convex hulls of the objects' meshes (reference page, "Saved convex hulls"). It is optional.
+
+Every other file is written under a temporary name (`<name>.tmp`) in the same directory and
+renamed over the old one. A set file with no points is deleted, and so is a set directory left without files;
 a built cell with no content is deleted, and so is an index that would list nothing. File names
 use the canonical decimal spelling of the cell coordinates (`-3_0`, never `-03_+0`); other files
 in these directories are ignored. One directory has one writer at a time.

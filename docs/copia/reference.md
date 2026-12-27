@@ -112,7 +112,7 @@ Kinds:
 | Kind | Shapes |
 | --- | --- |
 | `SHAPES` | The listed shapes, each with its transform. No collider when the list is empty. |
-| `MESH_CONVEX` | The convex hull of the object's mesh, built once per mesh and cached (once per mesh and `simplify_hull` value). |
+| `MESH_CONVEX` | The convex hull of the object's mesh, built once per mesh and cached (once per mesh and `simplify_hull` value). A store takes it from its saved hulls when it can, see "Saved convex hulls". |
 | `MESH_TRIMESH` | The mesh as a triangle mesh, built once per mesh and cached. |
 | `FIT_BOX` | One box of the bounds' size, centred on the bounds. |
 | `FIT_CAPSULE` | One capsule along Y: radius half the larger horizontal extent, height the vertical extent (at least twice the radius), centred on the bounds. |
@@ -125,7 +125,7 @@ Signals: `changed` on every set; `build_inputs_changed` when `min_scale` changes
 | Method | Meaning |
 | --- | --- |
 | `has_collider() -> bool` | False only for `SHAPES` without a shape. |
-| `resolve_shapes(mesh) -> Array` | `[{shape: Shape3D, transform: Transform3D}]` for any kind. A pure function of the settings and the mesh. Mesh kinds and fitted kinds give an empty array without a mesh; `SHAPES` ignores the mesh. |
+| `resolve_shapes(mesh, saved: CopiaMeshShapes = null) -> Array` | `[{shape: Shape3D, transform: Transform3D}]` for any kind. A pure function of the settings and the mesh. Mesh kinds and fitted kinds give an empty array without a mesh; `SHAPES` ignores the mesh. A convex hull that is not cached yet is taken from `saved` when that has one that fits the mesh, and computed otherwise. |
 | `static clear_cache()` | Frees the cached mesh-derived shapes. |
 
 The instance's scale applies to the shapes when the store creates the bodies.
@@ -158,7 +158,7 @@ unscaled. It creates no child nodes and nothing it creates is saved with the sce
 
 | Property | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `data_directory` | `String` | empty | Directory of `sets/`, `cells/`, `far/` and `store.json`. |
+| `data_directory` | `String` | empty | Directory of `sets/`, `cells/`, `far/`, `store.json` and `mesh_shapes.res`. |
 | `cell_size` | `float` | 64.0 | Cell edge in metres. Changing it needs a full rebuild. |
 | `impostor_cell_size` | `float` | 128.0 | Far cell edge in metres, a multiple of `cell_size`. A build input of every object with an impostor. |
 | `target` | `NodePath` | empty | The node of the default source. Empty: the viewport's current `Camera3D` in a game, the editor's 3D viewport camera in the editor. |
@@ -185,6 +185,7 @@ and for the reads in flight, so the directory has one writer and no reader while
 | `rebuild_all_cells() -> Array` | The cells `rebuild_all` builds, from the index files, for `build_async(cells, true)`. |
 | `build_async(cells := [], force := false) -> bool` | The same build as `build(cells, force)` on the node's background build thread (the one object-change rebuilds use); empty `cells` builds the stale cells, found on that thread. Returns false and starts nothing when a background build already runs or there is no data directory. Emits `build_started` now and `build_finished(report)` once the result is applied, in a later frame (the node must be in the tree; a synchronous call such as `write` or `build` waits for it first). The node keeps streaming meanwhile but reads no file until the build is done. |
 | `is_building() -> bool` | True while a background build (`build_async` or an object-change rebuild) runs. |
+| `save_mesh_shapes(force := false) -> Dictionary` | Writes the convex hulls the store's objects need to `mesh_shapes.res`, without building a cell; see "Saved convex hulls". Returns `{ok, error, hulls, computed, written, usec}`: the hulls in the file, how many of them were computed by this call, and whether the file changed. |
 | `stale_cells() -> Array` | `CopiaBuild.stale_cells` with the descriptors of every known object. |
 | `list_sets() -> PackedStringArray`, `remove_set(name) -> Dictionary` | `remove_set` returns `{cells, build}` and rebuilds the cells the set had content in. |
 | `set_summary() -> Array` | `[{set, cells, instances}]`, one entry per set with points, sorted by name: the cells it has points in and its point count, from the sets index in one call (`CopiaSets.cell_points`); no per-cell file is opened. |
@@ -284,6 +285,26 @@ How streaming works:
 Configuration warnings: no or missing data directory, `unload_margin` not above `load_margin`,
 `impostor_cell_size` not a multiple of `cell_size`, an object `batch_size` that does not divide
 `cell_size`.
+
+### Saved convex hulls
+
+Computing the convex hull of a mesh blocks the main thread, for a simplified hull of a detailed
+mesh for tens of milliseconds. `mesh_shapes.res` in the data directory (a `CopiaMeshShapes` resource)
+holds the hulls of the objects whose physics settings are of kind `MESH_CONVEX`, so a game reads
+them instead. Every successful build that had a cell to build brings the file up to date, after
+the cells, on the main thread. Call `save_mesh_shapes()` on the node to write it for data built
+before the file existed, or after a change that makes no cell stale (another mesh with the same
+bounds, another `simplify_hull`); the node need not be in the tree.
+
+- A hull is found by the mesh's resource path and used only while the mesh has the bounds and the
+  vertex and index counts per surface it was computed from. Otherwise, or without a file, the
+  hull is computed when it is first needed.
+- A mesh edited so that bounds and counts all stay the same is not noticed. A build with `force`,
+  or `save_mesh_shapes(true)`, computes every hull again.
+- Only an `ArrayMesh` with a resource path (every imported mesh) has a saved hull. Primitive
+  meshes and meshes made in memory are computed. Triangle meshes (`MESH_TRIMESH`) are not saved.
+- A file that cannot be written gives a warning and does not fail the build.
+- Each store reads its own file when it enters the world.
 
 ## CopiaSource3D
 

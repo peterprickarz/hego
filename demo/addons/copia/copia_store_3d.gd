@@ -42,12 +42,16 @@ signal build_finished(report: Dictionary)
 
 const ObjectScript := preload("res://addons/copia/copia_object.gd")
 const RenderScript := preload("res://addons/copia/copia_render_settings.gd")
+const PhysicsScript := preload("res://addons/copia/copia_physics_settings.gd")
+const MeshShapesScript := preload("res://addons/copia/copia_mesh_shapes.gd")
 const SourceScript := preload("res://addons/copia/copia_source_3d.gd")
 const DebugScript := preload("res://addons/copia/copia_debug.gd")
 const EXTENSION := "res://addons/copia/bin/copia.gdextension"
 ## Seconds between the last build input change of an object and the rebuild it causes.
 const REBUILD_DELAY := 0.5
 const CELL_EXTENSION := ".copiacell"
+## The file of [method save_mesh_shapes] in [member data_directory].
+const MESH_SHAPES_FILE := "mesh_shapes.res"
 ## Step budget of [method load_now], in microseconds: effectively unlimited.
 const LOAD_NOW_BUDGET_USEC := 100000000
 ## Section kinds by the streamer's kind index.
@@ -254,6 +258,9 @@ var _objects := {}  # path -> info Dictionary, or null when the path does not re
 var _set_paths := {}  # path -> true, the object paths of the set files (sets index)
 var _set_paths_loaded := false
 var _dir_paths := {}  # path -> true, seen in a cached directory
+var _mesh_shapes: MeshShapesScript  # the saved convex hulls; null without a file
+var _mesh_shapes_loaded := false
+var _mesh_shapes_unsaved := false  # writing the file failed: _mesh_shapes is newer than it
 var _ranges_dirty := true
 var _max_draw_range := INF
 var _max_collider_range := INF
@@ -278,6 +285,7 @@ var _last_position := Vector3.ZERO
 var _has_position := false
 var _timer := 0.0
 var _build_thread: Thread
+var _build_forced := false  # the force argument of the build on it
 var _rebuild_timer := -1.0
 var _last_build := {}
 var _default_render := RenderScript.new()
@@ -595,8 +603,9 @@ func clear_suppressions() -> void:
 
 
 ## Builds [param cells] ([Vector2i] cells or [method stale_cells] entries); empty builds every
-## stale cell. [param force] rebuilds cells whose inputs did not change. Loaded cells that change
-## are refreshed. Returns the result of [code]CopiaBuild.build_cells[/code].
+## stale cell. [param force] rebuilds cells whose inputs did not change, and computes every saved
+## convex hull again ([method save_mesh_shapes]). Loaded cells that change are refreshed. Returns
+## the result of [code]CopiaBuild.build_cells[/code].
 func build(cells := [], force := false) -> Dictionary:
 	_quiesce()
 	if cells.is_empty():
@@ -662,6 +671,51 @@ func build_async(cells := [], force := false) -> bool:
 ## True while a background build ([method build_async] or an object-change rebuild) runs.
 func is_building() -> bool:
 	return _build_thread != null
+
+
+## Writes the convex hulls the store's objects need (physics settings of kind
+## [constant CopiaPhysicsSettings.Kind.MESH_CONVEX]) to [code]mesh_shapes.res[/code] in
+## [member data_directory], so that loading a collider does not compute them. Builds no cell and
+## needs no world, so a tool can call it on existing data. Every build that had a cell to build
+## calls it; call it after a change that makes no cell stale, such as a mesh with the same bounds.
+## Hulls whose mesh did not change (same bounds, vertex and index counts) are kept, others
+## computed on the calling thread; [param force] computes all of them. The file is written only
+## when its content changes, and deleted when no hull is needed. A mesh without a hull in the
+## file, or changed since, is computed when it is first needed, as without the file.
+## Returns [code]{ok, error, hulls, computed, written, usec}[/code].
+func save_mesh_shapes(force := false) -> Dictionary:
+	var started := Time.get_ticks_usec()
+	var report := {"ok": false, "error": "", "hulls": 0, "computed": 0, "written": false, "usec": 0}
+	if data_directory.is_empty():
+		report.error = "no data directory"
+		return report
+	if not _mesh_shapes_loaded:
+		_load_mesh_shapes()
+	var shapes := MeshShapesScript.new()
+	for path in object_paths():
+		var info = _info(path)
+		if info == null or not info.has_physics or info.object.physics.kind != PhysicsScript.Kind.MESH_CONVEX:
+			continue
+		if shapes.add_hull(info.object.mesh, info.object.physics.simplify_hull, null if force else _mesh_shapes):
+			report.computed += 1
+	report.hulls = shapes.hull_count()
+	var file := data_directory.path_join(MESH_SHAPES_FILE)
+	var on_disk := FileAccess.file_exists(file)
+	var error := OK
+	if shapes.hulls.is_empty():
+		if on_disk:
+			error = DirAccess.remove_absolute(file)
+			report.written = error == OK
+	elif not on_disk or _mesh_shapes_unsaved or _mesh_shapes == null or shapes.hulls != _mesh_shapes.hulls:
+		error = ResourceSaver.save(shapes, file)
+		report.written = error == OK
+	_mesh_shapes = shapes
+	_mesh_shapes_unsaved = error != OK
+	report.ok = error == OK
+	if error != OK:
+		report.error = "%s: %s" % [file, error_string(error)]
+	report.usec = Time.get_ticks_usec() - started
+	return report
 
 
 ## The cells whose built files differ from their inputs: [code]CopiaBuild.stale_cells[/code] with
@@ -1264,6 +1318,8 @@ func _reset_data() -> void:
 	_dir_paths.clear()
 	_set_paths.clear()
 	_set_paths_loaded = false
+	_mesh_shapes = null
+	_mesh_shapes_loaded = false
 	_scanned = false
 	_ranges_dirty = true
 	if _streamer != null:
@@ -1288,8 +1344,19 @@ func _scan() -> void:
 			if not _dir_paths.has(path):
 				_dir_paths[path] = true
 	_load_object_paths()
+	_load_mesh_shapes()
 	_scanned = true
 	_ranges_dirty = true
+
+
+func _load_mesh_shapes() -> void:
+	_mesh_shapes = null
+	_mesh_shapes_loaded = true
+	_mesh_shapes_unsaved = false
+	var file := data_directory.path_join(MESH_SHAPES_FILE)
+	if not data_directory.is_empty() and ResourceLoader.exists(file):
+		# Past the cache: another node or a tool may have written the file since.
+		_mesh_shapes = ResourceLoader.load(file, "", ResourceLoader.CACHE_MODE_IGNORE) as MeshShapesScript
 
 
 # Every built and far cell with its object summary (CopiaCells.list_cells).
@@ -1410,7 +1477,7 @@ func _collider_reach(info: Dictionary) -> float:
 # alive by the info.
 func _shapes(info: Dictionary) -> Array:
 	if info.shapes == null:
-		var refs: Array = info.object.physics.resolve_shapes(info.object.mesh) if info.has_physics else []
+		var refs: Array = info.object.physics.resolve_shapes(info.object.mesh, _mesh_shapes) if info.has_physics else []
 		var shapes := []
 		for entry in refs:
 			shapes.append({"shape": entry.shape.get_rid(), "transform": entry.transform})
@@ -1589,6 +1656,7 @@ func _settle_reads() -> void:
 func _build_now(cells: Array, force: bool) -> Dictionary:
 	var result: Dictionary = _native_static("CopiaBuild", "build_cells", [data_directory, cell_size, cells, _descriptors(), force])
 	_apply_build_result(result)
+	_save_built_mesh_shapes(result, force)
 	return result
 
 
@@ -1621,6 +1689,7 @@ func _start_background_build(cells := [], force := false) -> void:
 	# Readers finish before the build writes; new reads wait until it is done.
 	_settle_reads()
 	_build_thread = Thread.new()
+	_build_forced = force
 	_build_thread.start(_build_job.bind(data_directory, cell_size, _descriptors(), cells.duplicate(), force))
 	build_started.emit()
 
@@ -1652,7 +1721,21 @@ func _finish_build(result: Dictionary) -> void:
 	if not result.get("ok", false):
 		push_warning("CopiaStore3D: background build failed: %s" % result.get("error"))
 	_apply_build_result(result)
+	_save_built_mesh_shapes(result, _build_forced)
 	build_finished.emit(result)
+
+
+# After a successful build that had a cell to build. The check for stale cells when a scene opens
+# usually has none, and then leaves the file alone. The build result does not depend on this.
+func _save_built_mesh_shapes(result: Dictionary, force: bool) -> void:
+	if not result.get("ok", false):
+		return
+	for list_name in ["written", "unchanged", "deleted"]:
+		if not result.get(list_name, PackedStringArray()).is_empty():
+			var saved := save_mesh_shapes(force)
+			if not saved.ok:
+				push_warning("CopiaStore3D: the convex hulls were not saved: %s" % saved.error)
+			return
 
 
 # Refreshes the files a build wrote or deleted: known cells, cached directories, loaded groups.

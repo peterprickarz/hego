@@ -29,8 +29,10 @@ enum Kind {
 ## [signal Resource.changed] is emitted too.
 signal build_inputs_changed
 
+const MeshShapesScript := preload("res://addons/copia/copia_mesh_shapes.gd")
+
 # Mesh-derived shapes per mesh: {Mesh: {key: Shape3D}}, the key being the kind, and for a convex
-# hull the kind and whether the hull is simplified.
+# hull CopiaMeshShapes.hull_key().
 static var _mesh_shapes := {}
 
 var _had_collider := true
@@ -102,8 +104,9 @@ func has_collider() -> bool:
 ## A pure function of the settings and the mesh, usable without a scene. Mesh-derived shapes are
 ## cached per mesh and shared between calls; fitted primitives are centred on the mesh's bounds,
 ## with capsule and cylinder along Y. A kind that needs a mesh gives an empty array without one;
-## [constant Kind.SHAPES] ignores the mesh.
-func resolve_shapes(mesh: Mesh) -> Array:
+## [constant Kind.SHAPES] ignores the mesh. A convex hull that is not cached yet is taken from
+## [param saved] when that has one that fits the mesh, and computed otherwise.
+func resolve_shapes(mesh: Mesh, saved: MeshShapesScript = null) -> Array:
 	var result := []
 	if kind == Kind.SHAPES:
 		for i in shapes.size():
@@ -118,7 +121,11 @@ func resolve_shapes(mesh: Mesh) -> Array:
 		var per_mesh: Dictionary = _mesh_shapes.get_or_add(mesh, {})
 		var key: Variant = kind
 		if kind == Kind.MESH_CONVEX:
-			key = "convex_simplified" if simplify_hull else "convex_full"
+			key = MeshShapesScript.hull_key(simplify_hull)
+			if saved != null and not per_mesh.has(key):
+				var hull := saved.find_hull(mesh, simplify_hull)
+				if hull != null:
+					per_mesh[key] = hull
 		if not per_mesh.has(key):
 			per_mesh[key] = mesh.create_convex_shape(true, simplify_hull) if kind == Kind.MESH_CONVEX else mesh.create_trimesh_shape()
 		if per_mesh[key] != null:

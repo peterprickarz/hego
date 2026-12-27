@@ -295,7 +295,9 @@ A game reads the built cells, the objects and the native library, not the set fi
   the filter; it is not a resource, and without it the game reads every cell's directory at
   start-up to learn the objects), the object and settings `.tres` files and everything they
   reference (a path stored in a cell is not a reference the exporter can see, so add the objects
-  folder to the filter), and the `addons/copia` folder with its library.
+  folder to the filter), `mesh_shapes.res` (the convex hulls of the colliders; add it to the
+  filter as well, or the game computes them while it loads), and the `addons/copia` folder with
+  its library.
 - **Leave out:** `sets/`, which is editor data. Exclude it with the filter `sets/*`.
 
 Data generated at run time into `user://` is not part of an export. A store whose data is in

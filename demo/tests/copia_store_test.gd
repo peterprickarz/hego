@@ -10,19 +10,22 @@
 ## the node with reads in flight leaves nothing; to_nodes gives
 ## back the written instance counts; set_summary matches the sets index; build_async builds in the
 ## background with its signals, refuses a second build while one runs, and leaves the loaded
-## groups in place; a settings change passes only the changed values to the live groups.
+## groups in place; a settings change passes only the changed values to the live groups; the
+## convex hulls saved by a build are the computed ones and are used instead of computing, per
+## store, while a changed mesh, a mesh without a path or a missing or unwritable file computes.
 ## Headless: the renderer is a dummy, so only bookkeeping is asserted. Objects are created in
 ## code and saved under a scratch directory in user://, which is deleted afterwards.
 ##
 ##   godot-4.7.2 --path demo --headless --script res://tests/copia_store_test.gd
 ##
-## Prints COPIA_STORE_TEST PASS or FAIL and exits 0 or 1. Run time: about 4 s.
+## Prints COPIA_STORE_TEST PASS or FAIL and exits 0 or 1. Run time: about 7 s.
 extends SceneTree
 
 const EXTENSION := "res://addons/copia/bin/copia.gdextension"
 const ObjectScript := preload("res://addons/copia/copia_object.gd")
 const RenderScript := preload("res://addons/copia/copia_render_settings.gd")
 const PhysicsScript := preload("res://addons/copia/copia_physics_settings.gd")
+const MeshShapesScript := preload("res://addons/copia/copia_mesh_shapes.gd")
 const StoreScript := preload("res://addons/copia/copia_store_3d.gd")
 const CELL := 64.0
 const CELLS := [Vector2i(0, 0), Vector2i(1, 0), Vector2i(0, 1), Vector2i(10, 10)]
@@ -224,6 +227,176 @@ func check_link(groups: Dictionary, cell: Vector2i, description: String) -> void
 	check(link.get("impostor") == impostor and link.get("batch") == far_batch(Vector2i(floori(cell.x / 2.0), floori(cell.y / 2.0)), cell) and is_equal_approx(link.get("swap_distance", 0.0), 60.0),
 			"%s: tree group of %s is linked to its far cell's batch at the tree range (%s)" % [description, cell, link])
 	check(store.get_drawer().get_group_info(impostor).linked_children.has(child), "%s: the impostor lists the child" % description)
+
+
+## A sphere as an [ArrayMesh], squashed to [param height].
+func dome(height: float) -> ArrayMesh:
+	var sphere := SphereMesh.new()
+	sphere.height = height
+	sphere.radial_segments = 16
+	sphere.rings = 8
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, sphere.get_mesh_arrays())
+	return mesh
+
+
+func hull_object(path: String, mesh: Mesh, simplify: bool) -> void:
+	var object := ObjectScript.new()
+	object.mesh = mesh
+	object.physics = PhysicsScript.new()
+	object.physics.simplify_hull = simplify
+	check(ResourceSaver.save(object, path) == OK, "%s saved" % path)
+
+
+func hull_points_for(paths: Array) -> Dictionary:
+	var transform := PackedFloat32Array()
+	var object := PackedInt32Array()
+	for i in paths.size():
+		transform.append_array(PackedFloat32Array([1, 0, 0, 0, 1, 0, 0, 0, 1, 10 + 4 * i, 0, 10]))
+		object.append(i)
+	return {"transform": transform, "object": object, "object_paths": PackedStringArray(paths)}
+
+
+## Forgets every object, mesh and shape, so the next store starts as a new game does.
+func forget_objects() -> void:
+	ObjectScript.clear_cache()
+	PhysicsScript.clear_cache()
+
+
+## {object path: points of its collider's hull} as a store in a new game resolves them.
+func loaded_hulls(directory: String, paths: Array) -> Dictionary:
+	forget_objects()
+	var node := new_store(directory)
+	var loaded: Dictionary = node.load_now(CENTRE)
+	check(loaded.ok and loaded.bodies == paths.size(), "every hull object has its body (%s)" % [loaded])
+	var result := {}
+	for path in paths:
+		result[path] = node._objects[path].shape_refs[0].shape.points
+	node.free()
+	return result
+
+
+func computed_hull(path: String) -> PackedVector3Array:
+	var object = load(path)
+	return object.mesh.create_convex_shape(true, object.physics.simplify_hull).points
+
+
+## Moves every hull in a file by [param offset], which shows whether a shape came from the file.
+func mark_hulls(file: String, offset: Vector3) -> void:
+	var saved = ResourceLoader.load(file, "", ResourceLoader.CACHE_MODE_IGNORE)
+	for mesh_path in saved.hulls:
+		for hull in saved.hulls[mesh_path]:
+			if hull != "signature":
+				saved.hulls[mesh_path][hull] = Transform3D(Basis.IDENTITY, offset) * saved.hulls[mesh_path][hull]
+	check(ResourceSaver.save(saved, file) == OK, "marked hulls saved")
+
+
+func check_mesh_shapes() -> void:
+	var folder := scratch.path_join("hulls")
+	DirAccess.make_dir_recursive_absolute(folder)
+	var low_mesh := folder.path_join("low.res")
+	var high_mesh := folder.path_join("high.res")
+	check(ResourceSaver.save(dome(0.6), low_mesh) == OK and ResourceSaver.save(dome(2.0), high_mesh) == OK, "hull meshes saved")
+	var low := folder.path_join("low.tres")
+	var low_full := folder.path_join("low_full.tres")
+	var high := folder.path_join("high.tres")
+	var box := folder.path_join("box.tres")
+	hull_object(low, load(low_mesh), true)
+	hull_object(low_full, load(low_mesh), false)
+	hull_object(high, load(high_mesh), true)
+	hull_object(box, BoxMesh.new(), true)
+	var paths := [low, low_full, high, box]
+	var hull_data := folder.path_join("data")
+	var file := hull_data.path_join(StoreScript.MESH_SHAPES_FILE)
+
+	# The build writes the hulls its objects need; they are the computed ones.
+	forget_objects()
+	var tool: Node3D = StoreScript.new()
+	tool.data_directory = hull_data
+	tool.cell_size = CELL
+	check(tool.write([], hull_points_for(paths)).ok and FileAccess.file_exists(file), "a build writes the hulls file")
+	var saved = ResourceLoader.load(file, "", ResourceLoader.CACHE_MODE_IGNORE)
+	check(saved.hull_count() == 3 and saved.hulls.size() == 2, "one hull per mesh and simplify_hull, none for a primitive mesh (%s)" % [saved.hulls.keys()])
+	for path in [low, low_full, high]:
+		var object = load(path)
+		check(saved.hull_points(object.mesh, object.physics.simplify_hull) == computed_hull(path), "the saved hull of %s is the computed one" % path.get_file())
+	check(saved.hull_points(load(high).mesh, false).is_empty(), "a hull no object needs is not saved")
+	var again: Dictionary = tool.save_mesh_shapes()
+	check(again.ok and again.hulls == 3 and again.computed == 0 and not again.written, "nothing changed: nothing computed or written (%s)" % [again])
+	again = tool.save_mesh_shapes(true)
+	check(again.ok and again.computed == 3 and not again.written, "force computes every hull; the same result is not written (%s)" % [again])
+	tool.free()
+
+	# A new game takes its shapes from the file, and computes what the file does not have.
+	mark_hulls(file, Vector3(100, 0, 0))
+	var marked = ResourceLoader.load(file, "", ResourceLoader.CACHE_MODE_IGNORE)
+	var hulls := loaded_hulls(hull_data, paths)
+	for path in [low, low_full, high]:
+		check(hulls[path] == marked.hull_points(load(path).mesh, path != low_full) and hulls[path] != computed_hull(path), "the collider of %s has the hull in the file" % path.get_file())
+	check(hulls[box] == computed_hull(box), "a primitive mesh's hull is computed")
+	var in_memory := dome(0.6)
+	var settings := PhysicsScript.new()
+	check(not MeshShapesScript.can_hold(in_memory) and settings.resolve_shapes(in_memory, marked)[0].shape.points == in_memory.create_convex_shape(true, true).points, "a mesh without a resource path is computed")
+
+	# Two stores: each has its own file, and one that is freed takes nothing from the other.
+	var other_data := folder.path_join("other_data")
+	var other_file := other_data.path_join(StoreScript.MESH_SHAPES_FILE)
+	forget_objects()
+	tool = StoreScript.new()
+	tool.data_directory = other_data
+	tool.cell_size = CELL
+	check(tool.write([], hull_points_for([high])).ok, "second hull store written")
+	tool.free()
+	mark_hulls(other_file, Vector3(0, 0, 100))
+	forget_objects()
+	var first := new_store(hull_data)
+	var second := new_store(other_data)
+	check(second.load_now(CENTRE).ok and second._objects[high].shape_refs[0].shape.points[0].z > 50.0, "the second store uses its own file")
+	second.free()
+	PhysicsScript.clear_cache()
+	check(first.load_now(CENTRE).ok and first._objects[high].shape_refs[0].shape.points[0].x > 50.0 and first._objects[low].shape_refs[0].shape.points[0].x > 50.0, "the first store keeps its file after the second is freed")
+	first.free()
+
+	# A changed mesh is computed until the file is refreshed, which needs no build.
+	forget_objects()
+	check(ResourceSaver.save(dome(1.2), high_mesh) == OK, "mesh changed")
+	hulls = loaded_hulls(hull_data, paths)
+	check(hulls[high] == computed_hull(high) and hulls[low] != computed_hull(low), "a changed mesh is computed, the others come from the file")
+	forget_objects()
+	tool = StoreScript.new()
+	tool.data_directory = hull_data
+	tool.cell_size = CELL
+	again = tool.save_mesh_shapes()
+	check(again.ok and again.hulls == 3 and again.computed == 1 and again.written, "a refresh computes only the changed mesh (%s)" % [again])
+	saved = ResourceLoader.load(file, "", ResourceLoader.CACHE_MODE_IGNORE)
+	check(saved.hull_points(load(high).mesh, true) == computed_hull(high), "the refreshed file has the new hull")
+
+	# Without the file everything is computed; a check that finds nothing stale does not write it,
+	# a background build does.
+	DirAccess.remove_absolute(file)
+	hulls = loaded_hulls(hull_data, paths)
+	for path in paths:
+		check(hulls[path] == computed_hull(path), "without the file the hull of %s is computed" % path.get_file())
+	root.add_child(tool)
+	tool.build()  # the changed mesh has other bounds
+	DirAccess.remove_absolute(file)
+	check(tool.build_async() and await wait_build(tool) and tool.get_last_build().stale.is_empty() and not FileAccess.file_exists(file), "a check that finds nothing stale leaves the file alone")
+	check(tool.build_async(tool.rebuild_all_cells(), true) and await wait_build(tool) and FileAccess.file_exists(file), "a background build writes the file")
+
+	# A file that cannot be written (a directory has its name) fails only the hulls.
+	print("COPIA_STORE_TEST: an error about mesh_shapes.res that cannot be saved is expected here")
+	DirAccess.remove_absolute(file)
+	DirAccess.make_dir_absolute(file)
+	again = tool.save_mesh_shapes()
+	check(not again.ok and not again.error.is_empty() and again.hulls == 3, "a failed save is reported (%s)" % [again])
+	check(tool.rebuild_all().ok and tool.load_now(CENTRE).ok, "a build and loading work when the hulls cannot be saved")
+	DirAccess.remove_absolute(file)
+	again = tool.save_mesh_shapes()
+	check(again.ok and again.written and again.computed == 0, "the hulls are written once that is possible (%s)" % [again])
+	tool.data_directory = ""
+	check(not tool.save_mesh_shapes().ok, "a store without a data directory reports it")
+	tool.free()
+	forget_objects()
 
 
 func run() -> void:
@@ -655,6 +828,8 @@ func run() -> void:
 		await process_frame
 	check(settled_count[0] == 2 and settled_store.is_settled(), "streaming_settled fired again after the move (%d)" % settled_count[0])
 	settled_store.free()
+
+	await check_mesh_shapes()
 
 	store.free()
 	ObjectScript.clear_cache()
