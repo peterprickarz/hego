@@ -1,6 +1,6 @@
 # HEGo Strata package
 
-This package is built from source commit 54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2. It cooks Houdini Digital Assets
+This package is built from source commit d60db444b6a25d6f36973cb4d1bbc3fed277fddc. It cooks Houdini Digital Assets
 into Strata layers and requires both other packages from the same source
 revision: HEGo at `addons/hego` and Strata at `addons/strata`.
 See `PACKAGE.json` for their branches. It contains no native code.
