@@ -2,7 +2,7 @@
   "format_version": 1,
   "package": "copia",
   "addon_path": "addons/copia",
-  "source_commit": "54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2",
+  "source_commit": "d60db444b6a25d6f36973cb4d1bbc3fed277fddc",
   "requires": [],
   "build_requires": ["godot-cpp submodule"],
   "requires_hego": false,
