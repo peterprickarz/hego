@@ -1,6 +1,6 @@
 # HEGo Terrain3D package
 
-This package is built from source commit 54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2. It sends Terrain3D nodes to HDAs
+This package is built from source commit d60db444b6a25d6f36973cb4d1bbc3fed277fddc. It sends Terrain3D nodes to HDAs
 as heightfield inputs and turns cooked heightfields and points into Terrain3D
 terrains and instances. It requires HEGo from the same source revision at
 `addons/hego`, and the Terrain3D addon by TokisanGames (tested with 1.0.1),

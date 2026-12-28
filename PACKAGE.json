@@ -2,7 +2,7 @@
   "format_version": 1,
   "package": "hego-terrain3d",
   "addon_path": "addons/hego_terrain3d",
-  "source_commit": "54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2",
-  "requires": [{"package": "hego", "branch": "release-next", "addon_path": "addons/hego", "source_commit": "54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2"}],
+  "source_commit": "d60db444b6a25d6f36973cb4d1bbc3fed277fddc",
+  "requires": [{"package": "hego", "branch": "release-next", "addon_path": "addons/hego", "source_commit": "d60db444b6a25d6f36973cb4d1bbc3fed277fddc"}],
   "external_requires": [{"name": "Terrain3D", "author": "TokisanGames", "url": "https://github.com/TokisanGames/Terrain3D", "addon_path": "addons/terrain_3d", "tested_version": "1.0.1", "installed_by": "user"}]
 }
