@@ -1,6 +1,6 @@
 # Strata addon package
 
-This standalone package is built from source commit 54e7a9e196ad8a87cd48e049bb7fc2f7f3d525f2. It depends on Godot
+This standalone package is built from source commit d60db444b6a25d6f36973cb4d1bbc3fed277fddc. It depends on Godot
 and godot-cpp, but does not require HEGo or Houdini. See `PACKAGE.json` for
 the package dependency declaration and `native-build.json` for binary receipts.
 
